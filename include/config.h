@@ -19,6 +19,11 @@
 // Set to 1 if turning the knob clockwise lowers the volume.
 #define ENCODER_REVERSE 0
 
-// Knob gestures.
-#define BUTTON_DOUBLE_CLICK_MS 260
-#define BUTTON_LONG_PRESS_MS   800
+// The panel sits upside down in the Waveshare case, so the picture (and touch)
+// is turned 180 degrees. Set to 0 if the screen shows upside down for you.
+#define SCREEN_FLIP 1
+
+// Haptic click when a button is tapped (0 = off) and the DRV2605L ROM effect
+// it plays (1 = strong click, 4 = sharp click, 7 = soft bump, 10 = double click).
+#define HAPTICS         1
+#define HAPTIC_EFFECT   1

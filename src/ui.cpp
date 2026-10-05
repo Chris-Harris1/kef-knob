@@ -5,10 +5,10 @@
 
 #include "config.h"
 
-LV_FONT_DECLARE(font_volume_132);
-LV_FONT_DECLARE(font_title_30);
-LV_FONT_DECLARE(font_body_22);
-LV_FONT_DECLARE(font_small_16);
+LV_FONT_DECLARE(font_volume_100);
+LV_FONT_DECLARE(font_title_24);
+LV_FONT_DECLARE(font_body_18);
+LV_FONT_DECLARE(font_small_14);
 
 namespace ui {
 namespace {
@@ -70,9 +70,8 @@ SourceButton sourceButtons[] = {
     {kef::Source::Coaxial, LV_SYMBOL_GPS},     {kef::Source::Analog, LV_SYMBOL_AUDIO},
 };
 constexpr int kSourceCount = sizeof(sourceButtons) / sizeof(sourceButtons[0]);
-constexpr int kFocusPower = kSourceCount;  // focus slot after the six sources
 constexpr lv_point_t kRingPos[kSourceCount] = {
-    {0, -152}, {132, -76}, {132, 76}, {0, 152}, {-132, 76}, {-132, -76},
+    {0, -114}, {99, -57}, {99, 57}, {0, 114}, {-99, 57}, {-99, -57},
 };
 
 lv_obj_t *dots[kPageCount];
@@ -100,8 +99,6 @@ lv_obj_t *volArc, *volNumber, *volCaption, *muteBtn, *muteIcon;
 lv_obj_t *chip, *chipIcon, *chipLabel;
 
 lv_obj_t *powerBtn, *powerIcon;
-int focus = 0;
-bool focusVisible = false;
 
 lv_obj_t *progressArc, *playerStatus, *titleLabel, *artistLabel, *albumLabel;
 lv_obj_t *prevBtn, *playBtn, *nextBtn, *playBtnIcon, *timeLabel;
@@ -135,6 +132,12 @@ lv_obj_t *makeLabel(lv_obj_t *parent, const lv_font_t *font, uint32_t color, con
   return l;
 }
 
+// A haptic click when a finger lands on the button, standing in for the
+// physical click the knob doesn't have.
+void addHaptic(lv_obj_t *obj) {
+  lv_obj_add_event_cb(obj, [](lv_event_t *) { board::click(); }, LV_EVENT_PRESSED, nullptr);
+}
+
 lv_obj_t *makeCircleButton(lv_obj_t *parent, int size, uint32_t bg, uint32_t bgPressed) {
   lv_obj_t *b = lv_button_create(parent);
   lv_obj_remove_style_all(b);
@@ -143,13 +146,10 @@ lv_obj_t *makeCircleButton(lv_obj_t *parent, int size, uint32_t bg, uint32_t bgP
   lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
   lv_obj_set_style_bg_color(b, col(bg), 0);
   lv_obj_set_style_bg_color(b, col(bgPressed), LV_STATE_PRESSED);
-  lv_obj_set_style_transform_width(b, -3, LV_STATE_PRESSED);
-  lv_obj_set_style_transform_height(b, -3, LV_STATE_PRESSED);
-  // Encoder focus ring (applied manually on the sources page).
-  lv_obj_set_style_outline_width(b, 3, LV_STATE_FOCUS_KEY);
-  lv_obj_set_style_outline_color(b, col(kText), LV_STATE_FOCUS_KEY);
-  lv_obj_set_style_outline_pad(b, 5, LV_STATE_FOCUS_KEY);
+  lv_obj_set_style_transform_width(b, -2, LV_STATE_PRESSED);
+  lv_obj_set_style_transform_height(b, -2, LV_STATE_PRESSED);
   lv_obj_set_style_opa(b, LV_OPA_30, LV_STATE_DISABLED);
+  addHaptic(b);
   return b;
 }
 
@@ -203,23 +203,9 @@ void formatTime(char *out, size_t size, uint32_t ms) {
 
 void renderDots(Page page) {
   for (int i = 0; i < kPageCount; ++i) {
-    lv_obj_set_width(dots[i], i == page ? 22 : 8);
+    lv_obj_set_width(dots[i], i == page ? 16 : 6);
     lv_obj_set_style_bg_color(dots[i], col(i == page ? accent : kTextFaint), 0);
   }
-}
-
-void renderFocus() {
-  for (int i = 0; i < kSourceCount; ++i) {
-    if (focusVisible && focus == i)
-      lv_obj_add_state(sourceButtons[i].btn, LV_STATE_FOCUS_KEY);
-    else
-      lv_obj_remove_state(sourceButtons[i].btn, LV_STATE_FOCUS_KEY);
-  }
-  if (focusVisible && focus == kFocusPower)
-    lv_obj_add_state(powerBtn, LV_STATE_FOCUS_KEY);
-  else
-    lv_obj_remove_state(powerBtn, LV_STATE_FOCUS_KEY);
-  markStale(kPageSources);
 }
 
 void renderVolume() {
@@ -287,7 +273,7 @@ void renderPlayer() {
   setEnabled(prevBtn, shown.canSkip);
   setEnabled(nextBtn, shown.canSkip);
   // The play triangle looks off-centre without a nudge.
-  lv_obj_align(playBtnIcon, LV_ALIGN_CENTER, playing ? 0 : 3, 0);
+  lv_obj_align(playBtnIcon, LV_ALIGN_CENTER, playing ? 0 : 2, 0);
 }
 
 void renderProgress() {
@@ -370,19 +356,6 @@ void togglePower() {
     kef::powerOn();
 }
 
-void activateFocus() {
-  if (focus == kFocusPower)
-    togglePower();
-  else
-    kef::setSource(sourceButtons[focus].source);
-}
-
-void focusCurrentSource() {
-  focus = 0;
-  for (int i = 0; i < kSourceCount; ++i)
-    if (sourceButtons[i].source == shown.source) focus = i;
-}
-
 void changeVolume(int direction, uint32_t timeMs) {
   // Spin faster, move further.
   const uint32_t gap = timeMs - lastDetentMs;
@@ -397,18 +370,18 @@ void changeVolume(int direction, uint32_t timeMs) {
 
 void buildVolumePage(lv_obj_t *tile) {
   volArc = lv_arc_create(tile);
-  lv_obj_set_size(volArc, 452, 452);
+  lv_obj_set_size(volArc, 340, 340);
   lv_obj_center(volArc);
   lv_arc_set_bg_angles(volArc, 135, 45);  // 270° sweep, gap at the bottom
   lv_arc_set_range(volArc, 0, 100);
   // Only the ring itself takes touches; without this the arc claims its whole
   // bounding box (nearly the full page) and swallows every page swipe.
   lv_obj_add_flag(volArc, LV_OBJ_FLAG_ADV_HITTEST);
-  lv_obj_set_ext_click_area(volArc, 8);  // a little slack for fingers on the ring
-  lv_obj_set_style_pad_all(volArc, 6, LV_PART_MAIN);
-  lv_obj_set_style_arc_width(volArc, 26, LV_PART_MAIN);
+  lv_obj_set_ext_click_area(volArc, 6);  // a little slack for fingers on the ring
+  lv_obj_set_style_pad_all(volArc, 4, LV_PART_MAIN);
+  lv_obj_set_style_arc_width(volArc, 20, LV_PART_MAIN);
   lv_obj_set_style_arc_color(volArc, col(kTrack), LV_PART_MAIN);
-  lv_obj_set_style_arc_width(volArc, 26, LV_PART_INDICATOR);
+  lv_obj_set_style_arc_width(volArc, 20, LV_PART_INDICATOR);
   lv_obj_set_style_arc_color(volArc, col(accent), LV_PART_INDICATOR);
   lv_obj_set_style_bg_color(volArc, col(kText), LV_PART_KNOB);
   lv_obj_set_style_pad_all(volArc, 2, LV_PART_KNOB);
@@ -419,30 +392,31 @@ void buildVolumePage(lv_obj_t *tile) {
 
   chip = lv_button_create(tile);
   lv_obj_remove_style_all(chip);
-  lv_obj_set_size(chip, LV_SIZE_CONTENT, 44);
+  lv_obj_set_size(chip, LV_SIZE_CONTENT, 34);
   lv_obj_set_style_radius(chip, LV_RADIUS_CIRCLE, 0);
   lv_obj_set_style_bg_opa(chip, LV_OPA_COVER, 0);
   lv_obj_set_style_bg_color(chip, col(kSurface), 0);
   lv_obj_set_style_bg_color(chip, col(kSurfacePressed), LV_STATE_PRESSED);
-  lv_obj_set_style_pad_hor(chip, 18, 0);
-  lv_obj_set_style_pad_column(chip, 10, 0);
+  lv_obj_set_style_pad_hor(chip, 14, 0);
+  lv_obj_set_style_pad_column(chip, 8, 0);
   lv_obj_set_flex_flow(chip, LV_FLEX_FLOW_ROW);
   lv_obj_set_flex_align(chip, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-  lv_obj_align(chip, LV_ALIGN_CENTER, 0, -124);
-  chipIcon = makeLabel(chip, &lv_font_montserrat_20, accent, LV_SYMBOL_WIFI);
-  chipLabel = makeLabel(chip, &lv_font_montserrat_20, kText, "Source");
+  lv_obj_align(chip, LV_ALIGN_CENTER, 0, -93);
+  chipIcon = makeLabel(chip, &lv_font_montserrat_16, accent, LV_SYMBOL_WIFI);
+  chipLabel = makeLabel(chip, &lv_font_montserrat_16, kText, "Source");
+  addHaptic(chip);
   lv_obj_add_event_cb(chip, [](lv_event_t *) { goToPage(kPageSources); }, LV_EVENT_CLICKED, nullptr);
 
-  volNumber = makeLabel(tile, &font_volume_132, kText, "--");
+  volNumber = makeLabel(tile, &font_volume_100, kText, "--");
   lv_obj_align(volNumber, LV_ALIGN_CENTER, 0, 2);
 
-  volCaption = makeLabel(tile, &lv_font_montserrat_16, kTextFaint, "VOLUME");
-  lv_obj_set_style_text_letter_space(volCaption, 4, 0);
-  lv_obj_align(volCaption, LV_ALIGN_CENTER, 0, 82);
+  volCaption = makeLabel(tile, &lv_font_montserrat_12, kTextFaint, "VOLUME");
+  lv_obj_set_style_text_letter_space(volCaption, 3, 0);
+  lv_obj_align(volCaption, LV_ALIGN_CENTER, 0, 62);
 
-  muteBtn = makeCircleButton(tile, 64, kSurface, kSurfacePressed);
-  lv_obj_align(muteBtn, LV_ALIGN_CENTER, 0, 148);
-  muteIcon = makeLabel(muteBtn, &lv_font_montserrat_24, kText, LV_SYMBOL_VOLUME_MAX);
+  muteBtn = makeCircleButton(tile, 50, kSurface, kSurfacePressed);
+  lv_obj_align(muteBtn, LV_ALIGN_CENTER, 0, 111);
+  muteIcon = makeLabel(muteBtn, &lv_font_montserrat_20, kText, LV_SYMBOL_VOLUME_MAX);
   lv_obj_center(muteIcon);
   lv_obj_add_event_cb(muteBtn, [](lv_event_t *) { kef::setMuted(!shown.muted); }, LV_EVENT_CLICKED, nullptr);
 }
@@ -450,32 +424,31 @@ void buildVolumePage(lv_obj_t *tile) {
 void buildSourcesPage(lv_obj_t *tile) {
   for (int i = 0; i < kSourceCount; ++i) {
     SourceButton &s = sourceButtons[i];
-    s.btn = makeCircleButton(tile, 104, kSurface, kSurfacePressed);
+    s.btn = makeCircleButton(tile, 80, kSurface, kSurfacePressed);
     lv_obj_align(s.btn, LV_ALIGN_CENTER, kRingPos[i].x, kRingPos[i].y);
-    s.iconLabel = makeLabel(s.btn, &lv_font_montserrat_28, kText, s.icon);
-    lv_obj_align(s.iconLabel, LV_ALIGN_CENTER, 0, -12);
-    s.nameLabel = makeLabel(s.btn, &lv_font_montserrat_14, kTextDim, kef::sourceLabel(s.source));
-    lv_obj_align(s.nameLabel, LV_ALIGN_CENTER, 0, 24);
+    s.iconLabel = makeLabel(s.btn, &lv_font_montserrat_20, kText, s.icon);
+    lv_obj_align(s.iconLabel, LV_ALIGN_CENTER, 0, -9);
+    s.nameLabel = makeLabel(s.btn, &lv_font_montserrat_12, kTextDim, kef::sourceLabel(s.source));
+    lv_obj_align(s.nameLabel, LV_ALIGN_CENTER, 0, 18);
     lv_obj_add_event_cb(
         s.btn,
         [](lv_event_t *e) {
           const int index = int(intptr_t(lv_event_get_user_data(e)));
-          focus = index;
           kef::setSource(sourceButtons[index].source);
         },
         LV_EVENT_CLICKED, (void *)intptr_t(i));
   }
 
-  powerBtn = makeCircleButton(tile, 88, kSurface, kSurfacePressed);
+  powerBtn = makeCircleButton(tile, 66, kSurface, kSurfacePressed);
   lv_obj_center(powerBtn);
-  powerIcon = makeLabel(powerBtn, &lv_font_montserrat_32, kTextFaint, LV_SYMBOL_POWER);
+  powerIcon = makeLabel(powerBtn, &lv_font_montserrat_24, kTextFaint, LV_SYMBOL_POWER);
   lv_obj_center(powerIcon);
   lv_obj_add_event_cb(powerBtn, [](lv_event_t *) { togglePower(); }, LV_EVENT_CLICKED, nullptr);
 }
 
 void buildPlayerPage(lv_obj_t *tile) {
   progressArc = lv_arc_create(tile);
-  lv_obj_set_size(progressArc, 468, 468);
+  lv_obj_set_size(progressArc, 352, 352);
   lv_obj_center(progressArc);
   lv_arc_set_rotation(progressArc, 270);
   lv_arc_set_bg_angles(progressArc, 0, 360);
@@ -484,51 +457,51 @@ void buildPlayerPage(lv_obj_t *tile) {
   lv_obj_remove_style(progressArc, nullptr, LV_PART_KNOB);
   lv_obj_remove_flag(progressArc, LV_OBJ_FLAG_CLICKABLE);
   lv_obj_set_style_pad_all(progressArc, 0, LV_PART_MAIN);
-  lv_obj_set_style_arc_width(progressArc, 6, LV_PART_MAIN);
+  lv_obj_set_style_arc_width(progressArc, 5, LV_PART_MAIN);
   lv_obj_set_style_arc_color(progressArc, col(kTrack), LV_PART_MAIN);
-  lv_obj_set_style_arc_width(progressArc, 6, LV_PART_INDICATOR);
+  lv_obj_set_style_arc_width(progressArc, 5, LV_PART_INDICATOR);
   lv_obj_set_style_arc_color(progressArc, col(accent), LV_PART_INDICATOR);
 
-  playerStatus = makeLabel(tile, &font_small_16, kTextFaint);
-  lv_obj_set_style_text_letter_space(playerStatus, 2, 0);
-  lv_obj_align(playerStatus, LV_ALIGN_CENTER, 0, -150);
+  playerStatus = makeLabel(tile, &font_small_14, kTextFaint);
+  lv_obj_set_style_text_letter_space(playerStatus, 1, 0);
+  lv_obj_align(playerStatus, LV_ALIGN_CENTER, 0, -114);
 
-  titleLabel = makeLabel(tile, &font_title_30, kText);
-  lv_obj_set_width(titleLabel, 340);
+  titleLabel = makeLabel(tile, &font_title_24, kText);
+  lv_obj_set_width(titleLabel, 260);
   lv_obj_set_style_text_align(titleLabel, LV_TEXT_ALIGN_CENTER, 0);
   lv_label_set_long_mode(titleLabel, LV_LABEL_LONG_SCROLL_CIRCULAR);
-  lv_obj_align(titleLabel, LV_ALIGN_CENTER, 0, -92);
+  lv_obj_align(titleLabel, LV_ALIGN_CENTER, 0, -74);
 
-  artistLabel = makeLabel(tile, &font_body_22, kTextDim);
-  lv_obj_set_width(artistLabel, 330);
+  artistLabel = makeLabel(tile, &font_body_18, kTextDim);
+  lv_obj_set_width(artistLabel, 256);
   lv_obj_set_style_text_align(artistLabel, LV_TEXT_ALIGN_CENTER, 0);
   lv_label_set_long_mode(artistLabel, LV_LABEL_LONG_DOT);
-  lv_obj_align(artistLabel, LV_ALIGN_CENTER, 0, -46);
+  lv_obj_align(artistLabel, LV_ALIGN_CENTER, 0, -39);
 
-  albumLabel = makeLabel(tile, &font_small_16, kTextFaint);
-  lv_obj_set_width(albumLabel, 310);
+  albumLabel = makeLabel(tile, &font_small_14, kTextFaint);
+  lv_obj_set_width(albumLabel, 244);
   lv_obj_set_style_text_align(albumLabel, LV_TEXT_ALIGN_CENTER, 0);
   lv_label_set_long_mode(albumLabel, LV_LABEL_LONG_DOT);
-  lv_obj_align(albumLabel, LV_ALIGN_CENTER, 0, -14);
+  lv_obj_align(albumLabel, LV_ALIGN_CENTER, 0, -13);
 
-  prevBtn = makeCircleButton(tile, 72, kSurface, kSurfacePressed);
-  lv_obj_align(prevBtn, LV_ALIGN_CENTER, -118, 72);
-  lv_obj_center(makeLabel(prevBtn, &lv_font_montserrat_24, kText, LV_SYMBOL_PREV));
+  prevBtn = makeCircleButton(tile, 56, kSurface, kSurfacePressed);
+  lv_obj_align(prevBtn, LV_ALIGN_CENTER, -90, 54);
+  lv_obj_center(makeLabel(prevBtn, &lv_font_montserrat_20, kText, LV_SYMBOL_PREV));
   lv_obj_add_event_cb(prevBtn, [](lv_event_t *) { kef::previousTrack(); }, LV_EVENT_CLICKED, nullptr);
 
-  playBtn = makeCircleButton(tile, 104, accent, accentPressed);
-  lv_obj_align(playBtn, LV_ALIGN_CENTER, 0, 72);
-  playBtnIcon = makeLabel(playBtn, &lv_font_montserrat_32, onAccent, LV_SYMBOL_PLAY);
-  lv_obj_align(playBtnIcon, LV_ALIGN_CENTER, 3, 0);
+  playBtn = makeCircleButton(tile, 80, accent, accentPressed);
+  lv_obj_align(playBtn, LV_ALIGN_CENTER, 0, 54);
+  playBtnIcon = makeLabel(playBtn, &lv_font_montserrat_24, onAccent, LV_SYMBOL_PLAY);
+  lv_obj_align(playBtnIcon, LV_ALIGN_CENTER, 2, 0);
   lv_obj_add_event_cb(playBtn, [](lv_event_t *) { kef::playPause(); }, LV_EVENT_CLICKED, nullptr);
 
-  nextBtn = makeCircleButton(tile, 72, kSurface, kSurfacePressed);
-  lv_obj_align(nextBtn, LV_ALIGN_CENTER, 118, 72);
-  lv_obj_center(makeLabel(nextBtn, &lv_font_montserrat_24, kText, LV_SYMBOL_NEXT));
+  nextBtn = makeCircleButton(tile, 56, kSurface, kSurfacePressed);
+  lv_obj_align(nextBtn, LV_ALIGN_CENTER, 90, 54);
+  lv_obj_center(makeLabel(nextBtn, &lv_font_montserrat_20, kText, LV_SYMBOL_NEXT));
   lv_obj_add_event_cb(nextBtn, [](lv_event_t *) { kef::nextTrack(); }, LV_EVENT_CLICKED, nullptr);
 
-  timeLabel = makeLabel(tile, &font_small_16, kTextFaint);
-  lv_obj_align(timeLabel, LV_ALIGN_CENTER, 0, 156);
+  timeLabel = makeLabel(tile, &font_small_14, kTextFaint);
+  lv_obj_align(timeLabel, LV_ALIGN_CENTER, 0, 116);
 }
 
 // Colour page: a ring of accent swatches with the current one named in the
@@ -536,41 +509,41 @@ void buildPlayerPage(lv_obj_t *tile) {
 void buildThemePage(lv_obj_t *page) {
   // Clockwise from the top, 45 degrees apart.
   constexpr lv_point_t kPos[kThemeCount] = {
-      {0, -150}, {106, -106}, {150, 0}, {106, 106}, {0, 150}, {-106, 106}, {-150, 0}, {-106, -106},
+      {0, -112}, {80, -80}, {112, 0}, {80, 80}, {0, 112}, {-80, 80}, {-112, 0}, {-80, -80},
   };
   static_assert(kThemeCount == 8, "swatch ring is laid out for eight themes");
   for (int i = 0; i < kThemeCount; ++i) {
-    lv_obj_t *swatch = makeCircleButton(page, 72, kThemes[i].accent, (kThemes[i].accent >> 1) & 0x7F7F7F);
+    lv_obj_t *swatch = makeCircleButton(page, 56, kThemes[i].accent, (kThemes[i].accent >> 1) & 0x7F7F7F);
     lv_obj_align(swatch, LV_ALIGN_CENTER, kPos[i].x, kPos[i].y);
     lv_obj_set_style_border_color(swatch, col(kText), 0);
     lv_obj_add_event_cb(
         swatch, [](lv_event_t *e) { applyTheme(int(intptr_t(lv_event_get_user_data(e))), true); },
         LV_EVENT_CLICKED, (void *)intptr_t(i));
-    themeChecks[i] = makeLabel(swatch, &lv_font_montserrat_24, kThemes[i].ink, LV_SYMBOL_OK);
+    themeChecks[i] = makeLabel(swatch, &lv_font_montserrat_20, kThemes[i].ink, LV_SYMBOL_OK);
     lv_obj_center(themeChecks[i]);
     themeSwatches[i] = swatch;
   }
-  lv_obj_t *caption = makeLabel(page, &lv_font_montserrat_16, kTextFaint, "COLOUR");
-  lv_obj_set_style_text_letter_space(caption, 4, 0);
-  lv_obj_align(caption, LV_ALIGN_CENTER, 0, -26);
-  themeName = makeLabel(page, &font_title_30, kText, "");
-  lv_obj_align(themeName, LV_ALIGN_CENTER, 0, 10);
+  lv_obj_t *caption = makeLabel(page, &lv_font_montserrat_12, kTextFaint, "COLOUR");
+  lv_obj_set_style_text_letter_space(caption, 3, 0);
+  lv_obj_align(caption, LV_ALIGN_CENTER, 0, -20);
+  themeName = makeLabel(page, &font_title_24, kText, "");
+  lv_obj_align(themeName, LV_ALIGN_CENTER, 0, 8);
 }
 
 void buildPageDots() {
   lv_obj_t *row = lv_obj_create(lv_layer_top());
   lv_obj_remove_style_all(row);
   lv_obj_remove_flag(row, LV_OBJ_FLAG_CLICKABLE);
-  lv_obj_set_size(row, LV_SIZE_CONTENT, 8);
+  lv_obj_set_size(row, LV_SIZE_CONTENT, 6);
   lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
   lv_obj_set_flex_align(row, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-  lv_obj_set_style_pad_column(row, 8, 0);
-  lv_obj_align(row, LV_ALIGN_BOTTOM_MID, 0, -14);
+  lv_obj_set_style_pad_column(row, 6, 0);
+  lv_obj_align(row, LV_ALIGN_BOTTOM_MID, 0, -10);
   for (auto &dot : dots) {
     dot = lv_obj_create(row);
     lv_obj_remove_style_all(dot);
     lv_obj_remove_flag(dot, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_size(dot, 8, 8);
+    lv_obj_set_size(dot, 6, 6);
     lv_obj_set_style_radius(dot, LV_RADIUS_CIRCLE, 0);
     lv_obj_set_style_bg_opa(dot, LV_OPA_COVER, 0);
   }
@@ -581,49 +554,49 @@ void buildOverlays() {
   toast = lv_obj_create(lv_layer_top());
   lv_obj_remove_style_all(toast);
   lv_obj_remove_flag(toast, LV_OBJ_FLAG_CLICKABLE);
-  lv_obj_set_size(toast, LV_SIZE_CONTENT, 48);
+  lv_obj_set_size(toast, LV_SIZE_CONTENT, 36);
   lv_obj_set_style_radius(toast, LV_RADIUS_CIRCLE, 0);
   lv_obj_set_style_bg_opa(toast, LV_OPA_COVER, 0);
   lv_obj_set_style_bg_color(toast, col(kSurfacePressed), 0);
-  lv_obj_set_style_pad_hor(toast, 20, 0);
-  lv_obj_set_style_pad_column(toast, 10, 0);
+  lv_obj_set_style_pad_hor(toast, 16, 0);
+  lv_obj_set_style_pad_column(toast, 8, 0);
   lv_obj_set_flex_flow(toast, LV_FLEX_FLOW_ROW);
   lv_obj_set_flex_align(toast, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-  lv_obj_align(toast, LV_ALIGN_TOP_MID, 0, 34);
-  toastIcon = makeLabel(toast, &lv_font_montserrat_20, accent, LV_SYMBOL_VOLUME_MAX);
-  toastLabel = makeLabel(toast, &lv_font_montserrat_24, kText, "--");
+  lv_obj_align(toast, LV_ALIGN_TOP_MID, 0, 26);
+  toastIcon = makeLabel(toast, &lv_font_montserrat_16, accent, LV_SYMBOL_VOLUME_MAX);
+  toastLabel = makeLabel(toast, &lv_font_montserrat_20, kText, "--");
   lv_obj_add_flag(toast, LV_OBJ_FLAG_HIDDEN);
 
   // Standby: one big wake button.
   standbyOverlay = makeOverlay();
-  lv_obj_t *wake = makeCircleButton(standbyOverlay, 150, kSurface, kSurfacePressed);
+  lv_obj_t *wake = makeCircleButton(standbyOverlay, 112, kSurface, kSurfacePressed);
   lv_obj_set_style_border_width(wake, 2, 0);
   lv_obj_set_style_border_color(wake, col(kTrack), 0);
-  lv_obj_align(wake, LV_ALIGN_CENTER, 0, -30);
-  wakeIcon = makeLabel(wake, &lv_font_montserrat_48, accent, LV_SYMBOL_POWER);
+  lv_obj_align(wake, LV_ALIGN_CENTER, 0, -22);
+  wakeIcon = makeLabel(wake, &lv_font_montserrat_36, accent, LV_SYMBOL_POWER);
   lv_obj_center(wakeIcon);
   lv_obj_add_event_cb(wake, [](lv_event_t *) { kef::powerOn(); }, LV_EVENT_CLICKED, nullptr);
-  lv_obj_align(makeLabel(standbyOverlay, &font_title_30, kText, "Standby"), LV_ALIGN_CENTER, 0, 82);
-  standbyName = makeLabel(standbyOverlay, &font_small_16, kTextFaint);
-  lv_obj_align(standbyName, LV_ALIGN_CENTER, 0, 120);
-  lv_obj_t *hint = makeLabel(standbyOverlay, &font_small_16, kTextFaint, "Tap or press the knob to wake");
-  lv_obj_align(hint, LV_ALIGN_CENTER, 0, 150);
+  lv_obj_align(makeLabel(standbyOverlay, &font_title_24, kText, "Standby"), LV_ALIGN_CENTER, 0, 62);
+  standbyName = makeLabel(standbyOverlay, &font_small_14, kTextFaint);
+  lv_obj_align(standbyName, LV_ALIGN_CENTER, 0, 90);
+  lv_obj_t *hint = makeLabel(standbyOverlay, &font_small_14, kTextFaint, "Tap to wake");
+  lv_obj_align(hint, LV_ALIGN_CENTER, 0, 114);
   lv_obj_add_flag(standbyOverlay, LV_OBJ_FLAG_HIDDEN);
 
   // Connecting: shown at boot and whenever Wi-Fi or the speaker drops out.
   connOverlay = makeOverlay();
   spinner = lv_spinner_create(connOverlay);
   lv_spinner_set_anim_params(spinner, 1100, 240);
-  lv_obj_set_size(spinner, 72, 72);
-  lv_obj_align(spinner, LV_ALIGN_CENTER, 0, -40);
-  lv_obj_set_style_arc_width(spinner, 6, LV_PART_MAIN);
+  lv_obj_set_size(spinner, 54, 54);
+  lv_obj_align(spinner, LV_ALIGN_CENTER, 0, -30);
+  lv_obj_set_style_arc_width(spinner, 5, LV_PART_MAIN);
   lv_obj_set_style_arc_color(spinner, col(kTrack), LV_PART_MAIN);
-  lv_obj_set_style_arc_width(spinner, 6, LV_PART_INDICATOR);
+  lv_obj_set_style_arc_width(spinner, 5, LV_PART_INDICATOR);
   lv_obj_set_style_arc_color(spinner, col(accent), LV_PART_INDICATOR);
-  connTitle = makeLabel(connOverlay, &font_body_22, kText, "Starting");
-  lv_obj_align(connTitle, LV_ALIGN_CENTER, 0, 40);
-  connDetail = makeLabel(connOverlay, &font_small_16, kTextFaint);
-  lv_obj_align(connDetail, LV_ALIGN_CENTER, 0, 72);
+  connTitle = makeLabel(connOverlay, &font_body_18, kText, "Starting");
+  lv_obj_align(connTitle, LV_ALIGN_CENTER, 0, 30);
+  connDetail = makeLabel(connOverlay, &font_small_14, kTextFaint);
+  lv_obj_align(connDetail, LV_ALIGN_CENTER, 0, 54);
 }
 
 // ---------------------------------------------------------------------------
@@ -685,18 +658,12 @@ void saveThemeIfDue() {
 // ---------------------------------------------------------------------------
 // Pages and slides
 
-constexpr int kScreen = 480;
+constexpr int kScreen = 360;
 
 void setPage(Page page) {
   activePage = page;
   for (int i = 0; i < kPageCount; ++i) lv_obj_set_x(content[i], (i - page) * kScreen);
   renderDots(page);
-  if (page == kPageSources) {
-    focusCurrentSource();
-  } else {
-    focusVisible = false;
-  }
-  renderFocus();
   setHidden(toast, true);
 }
 
@@ -739,8 +706,8 @@ void finishSlide(Page page) {
   lv_display_trigger_activity(nullptr);
 }
 
-// Animated page change (knob double-press, source chip). Wraps from the last
-// page to the first without animation.
+// Animated page change (the source chip). Jumps of more than one page
+// happen without animation.
 void slideToPage(Page target) {
   const int dir = target - activePage;
   if (dir == 0) return;
@@ -771,7 +738,7 @@ bool swipeCanStartAt(int16_t x, int16_t y) {
   if (activePage == kPageVolume) {
     // Drags that start on the volume ring belong to the ring.
     const int dx = x - kScreen / 2, dy = y - kScreen / 2;
-    if (dx * dx + dy * dy > 185 * 185) return false;
+    if (dx * dx + dy * dy > 138 * 138) return false;
   }
   return true;
 }
@@ -798,7 +765,7 @@ void trackSwipe(int dir) {
     drawSlide(from, dir, progress);
   }
 
-  const bool commit = progress > kScreen / 3 || velocity > 0.5f;
+  const bool commit = progress > kScreen / 3 || velocity > 0.4f;
   const int target = commit ? kScreen : 0;
   const uint32_t duration = 60 + uint32_t(abs(target - progress)) * 220 / kScreen;
   animateSlide(from, dir, progress, target, duration);
@@ -817,11 +784,11 @@ void detectSwipe() {
   }
   if (!swipe.eligible) return;
   const int dx = x - swipe.startX, dy = y - swipe.startY;
-  if (abs(dy) > 30 && abs(dy) > abs(dx)) {
+  if (abs(dy) > 24 && abs(dy) > abs(dx)) {
     swipe.eligible = false;  // vertical movement: not a page swipe
     return;
   }
-  if (abs(dx) < 20) return;
+  if (abs(dx) < 16) return;
   const int dir = dx < 0 ? 1 : -1;  // finger moving left reveals the page to the right
   const int target = activePage + dir;
   swipe.eligible = false;
@@ -889,51 +856,17 @@ void applyState(const kef::State &s) {
   renderOverlays();
 }
 
+// The knob only turns: volume on most pages, a live colour preview on the
+// Colour page. Everything else is a tap or a swipe.
 void handleInput(const board::InputEvent &input) {
   lv_display_trigger_activity(nullptr);
-  if (!haveState || !shown.wifiConnected || !shown.reachable) return;
+  if (!haveState || !shown.wifiConnected || !shown.reachable || !shown.poweredOn) return;
 
-  if (!shown.poweredOn) {
-    if (input.type == board::Input::Click || input.type == board::Input::LongPress) kef::powerOn();
-    return;
-  }
-
-  const Page page = activePage;
-  switch (input.type) {
-    case board::Input::RotateCw:
-    case board::Input::RotateCcw: {
-      const int direction = input.type == board::Input::RotateCw ? 1 : -1;
-      if (page == kPageSources) {
-        if (focusVisible) focus = (focus + direction + kSourceCount + 1) % (kSourceCount + 1);
-        focusVisible = true;
-        renderFocus();
-      } else if (page == kPageTheme) {
-        applyTheme(themeIndex + direction, true);  // live preview, saved once you stop
-      } else {
-        changeVolume(direction, input.timeMs);
-      }
-      break;
-    }
-    case board::Input::Click:
-      if (page == kPageSources) {
-        if (focusVisible) activateFocus();
-        focusVisible = true;
-        renderFocus();
-      } else if (page == kPageVolume) {
-        kef::setMuted(!shown.muted);
-      } else if (page == kPageTheme) {
-        goToPage(kPageVolume);
-      } else if (shown.canPlayPause) {
-        kef::playPause();
-      }
-      break;
-    case board::Input::DoubleClick:
-      goToPage(Page((page + 1) % kPageCount));
-      break;
-    case board::Input::LongPress:
-      kef::standby();
-      break;
-  }
+  const int direction = input.type == board::Input::RotateCw ? 1 : -1;
+  if (activePage == kPageTheme)
+    applyTheme(themeIndex + direction, true);  // saved once you stop
+  else
+    changeVolume(direction, input.timeMs);
 }
 
 void tick() {

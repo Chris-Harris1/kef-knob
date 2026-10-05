@@ -1,7 +1,7 @@
-// KEF LS50 Wireless II remote for the Elecrow CrowPanel 2.1" rotary display.
+// KEF LS50 Wireless II remote for the Waveshare ESP32-S3-Knob-Touch-LCD-1.8.
 //
-// Core 1 (Arduino loop): LVGL, touch, knob button, UI.
-// Core 0: Wi-Fi, knob rotation sampling, KEF event polling and commands.
+// Core 1 (Arduino loop): LVGL, touch, haptics, UI.
+// Core 0: Wi-Fi, knob sampling, KEF event polling and commands.
 
 #include <Arduino.h>
 #include <lvgl.h>

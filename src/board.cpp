@@ -1,156 +1,81 @@
 #include "board.h"
 
-#include <Adafruit_CST8XX.h>
 #include <Arduino_GFX_Library.h>
-#include <PCF8574.h>
 #include <Wire.h>
-#include <esp_lcd_panel_ops.h>
-#include <esp_lcd_panel_rgb.h>
 #include <lvgl.h>
 
-#include <atomic>
-
 #include "config.h"
+#include "panel_init.h"
 
-// Pin map and init sequence follow Elecrow's reference sketch:
-// https://github.com/Elecrow-RD/CrowPanel-2.1inch-HMI-ESP32-Rotary-Display-480-480-IPS-Round-Touch-Knob-Screen
+// Pin map from Waveshare's demo code and schematic for the
+// ESP32-S3-Knob-Touch-LCD-1.8, checked against the community's measurements:
+// https://github.com/teetotum-rs/firmware/tree/main/docs/hardware
 
 namespace board {
 namespace {
 
-constexpr int kWidth = 480;
-constexpr int kHeight = 480;
-constexpr size_t kFrameBytes = kWidth * kHeight * 2;
-constexpr int kBounceBufferLines = 40;  // panel DMA bounce buffers (x2), internal SRAM
+constexpr int kWidth = 360;
+constexpr int kHeight = 360;
 
-constexpr int kPinSda = 38;
-constexpr int kPinScl = 39;
-constexpr int kPinEncA = 42;
-constexpr int kPinEncB = 4;
-constexpr int kPinBacklight = 6;
+constexpr int kPinLcdCs = 14;
+constexpr int kPinLcdClk = 13;
+constexpr int kPinLcdD0 = 15;
+constexpr int kPinLcdD1 = 16;
+constexpr int kPinLcdD2 = 17;
+constexpr int kPinLcdD3 = 18;
+constexpr int kPinLcdReset = 21;
+constexpr int kPinBacklight = 47;
 
-constexpr uint8_t kAddrExpander = 0x21;
+constexpr int kPinSda = 11;  // touch and haptics share this bus
+constexpr int kPinScl = 12;
+constexpr int kPinTouchReset = 10;
+
+// The knob lines aren't a quadrature pair: each detent pulls one of them low
+// for 15-30 ms, GPIO8 for clockwise and GPIO7 for counter-clockwise.
+constexpr int kPinKnobCw = 8;
+constexpr int kPinKnobCcw = 7;
+
+// The DRV2605L answers on I2C regardless, but its output stage stays off
+// unless this is high. (It doubles as the UART to the board's second chip,
+// which idles high, so holding it high is safe.)
+constexpr int kPinHapticEnable = 38;
+
 constexpr uint8_t kAddrTouch = 0x15;
+constexpr uint8_t kAddrHaptic = 0x5A;
 
-// PCF8574 I/O expander lines.
-constexpr uint8_t kExpTouchReset = P0;
-constexpr uint8_t kExpTouchInt = P2;
-constexpr uint8_t kExpLcdPower = P3;
-constexpr uint8_t kExpLcdReset = P4;
-constexpr uint8_t kExpEncoderButton = P5;
-
-PCF8574 expander(kAddrExpander, kPinSda, kPinScl);
-Adafruit_CST8XX touch;
+void writeReg(uint8_t addr, uint8_t reg, uint8_t value) {
+  Wire.beginTransmission(addr);
+  Wire.write(reg);
+  Wire.write(value);
+  Wire.endTransmission();
+}
 
 // ---------------------------------------------------------------------------
 // Display
 //
-// The RGB panel is driven through esp_lcd directly; Arduino_GFX is only used
-// to send the ST7701 init commands. The driver owns three PSRAM framebuffers:
-//  - LVGL renders in direct mode into buffers 0 and 1 and swaps at vsync, so a
-//    half-drawn frame is never on screen (no tearing).
-//  - Page slides (slideFrame) cycle through all three, so the next frame can
-//    be composed while the previous one waits for its vsync.
+// The ST77916 has its own frame memory, so unlike an RGB panel nothing streams
+// from PSRAM: LVGL renders changed areas into a PSRAM buffer and the flush
+// pushes them over QSPI at 80 MHz.
 
-Arduino_DataBus *panelBus = new Arduino_SWSPI(
-    GFX_NOT_DEFINED /* DC: ST7701 uses 9-bit SPI */, 16 /* CS */, 2 /* SCK */, 1 /* SDA */,
-    GFX_NOT_DEFINED /* MISO */);
+Arduino_DataBus *panelBus =
+    new Arduino_ESP32QSPI(kPinLcdCs, kPinLcdClk, kPinLcdD0, kPinLcdD1, kPinLcdD2, kPinLcdD3);
+// Rotation 2 sets MADCTL to 0xC0, turning the picture to suit the case.
+Arduino_GFX *panel = new Arduino_ST77916(panelBus, kPinLcdReset, SCREEN_FLIP ? 2 : 0, true /* IPS */,
+                                         kWidth, kHeight, 0, 0, 0, 0, kPanelInit, sizeof(kPanelInit));
 
-esp_lcd_panel_handle_t panel = nullptr;
-void *framebuffers[3] = {};
-int shownFb = 0;     // on screen
-int pendingFb = -1;  // handed to the driver, goes on screen at the next vsync
-SemaphoreHandle_t vsyncSem;
+// LVGL's draw buffer. Page slides also compose their frames in it, since LVGL
+// isn't drawing while a slide runs.
+uint16_t *drawBuf = nullptr;
+constexpr size_t kFrameBytes = kWidth * kHeight * 2;
 
-bool IRAM_ATTR onVsync(esp_lcd_panel_handle_t, const esp_lcd_rgb_panel_event_data_t *, void *) {
-  BaseType_t woken = pdFALSE;
-  xSemaphoreGiveFromISR(vsyncSem, &woken);
-  return woken == pdTRUE;
-}
-
-void initPanel() {
-  // ST7701 register setup over 9-bit SPI, as Arduino_RGB_Display::begin() does.
-  panelBus->begin();
-  panelBus->sendCommand(0x01);  // software reset
-  delay(120);
-  panelBus->batchOperation(st7701_type5_init_operations, sizeof(st7701_type5_init_operations));
-  // Keep MADCTL's BGR bit set (as Elecrow's sketch does).
-  panelBus->beginWrite();
-  panelBus->writeCommand(0x36);
-  panelBus->write(0x08);
-  panelBus->endWrite();
-
-  esp_lcd_rgb_panel_config_t cfg = {};
-  cfg.clk_src = LCD_CLK_SRC_DEFAULT;
-  cfg.timings.pclk_hz = 12000000;  // ~45 Hz refresh
-  cfg.timings.h_res = kWidth;
-  cfg.timings.v_res = kHeight;
-  cfg.timings.hsync_pulse_width = 4;
-  cfg.timings.hsync_back_porch = 20;
-  cfg.timings.hsync_front_porch = 10;
-  cfg.timings.vsync_pulse_width = 4;
-  cfg.timings.vsync_back_porch = 20;
-  cfg.timings.vsync_front_porch = 10;
-  cfg.data_width = 16;
-  cfg.bits_per_pixel = 16;
-  cfg.num_fbs = 3;
-  cfg.bounce_buffer_size_px = kWidth * kBounceBufferLines;  // slack while Wi-Fi/CPU use PSRAM
-  cfg.dma_burst_size = 64;
-  cfg.hsync_gpio_num = 15;
-  cfg.vsync_gpio_num = 7;
-  cfg.de_gpio_num = 40;
-  cfg.pclk_gpio_num = 41;
-  cfg.disp_gpio_num = -1;
-  // Data lines, LSB first: blue, green, red. Red and blue are deliberately
-  // crossed relative to Elecrow's pin map: this panel shows R/B swapped against
-  // LVGL's RGB565, and crossing the pins fixes that at no cost.
-  const int dataPins[16] = {
-      46, 3,  8,  18, 17,     // D0-D4   (Elecrow labels these R0-R4)
-      14, 13, 12, 11, 10, 9,  // D5-D10  green
-      5,  45, 48, 47, 21,     // D11-D15 (Elecrow labels these B0-B4)
-  };
-  memcpy(cfg.data_gpio_nums, dataPins, sizeof(dataPins));
-  cfg.flags.fb_in_psram = 1;
-
-  ESP_ERROR_CHECK(esp_lcd_new_rgb_panel(&cfg, &panel));
-  esp_lcd_rgb_panel_event_callbacks_t callbacks = {};
-  callbacks.on_vsync = onVsync;
-  ESP_ERROR_CHECK(esp_lcd_rgb_panel_register_event_callbacks(panel, &callbacks, nullptr));
-  ESP_ERROR_CHECK(esp_lcd_panel_reset(panel));
-  ESP_ERROR_CHECK(esp_lcd_panel_init(panel));
-  ESP_ERROR_CHECK(esp_lcd_rgb_panel_get_frame_buffer(panel, 3, &framebuffers[0], &framebuffers[1],
-                                                     &framebuffers[2]));
-  for (void *fb : framebuffers) memset(fb, 0, kFrameBytes);
-}
-
-// Queues framebuffer `index` for the next vsync without waiting for it.
-void queueFb(int index) {
-  xSemaphoreTake(vsyncSem, 0);  // a vsync from before this point isn't our swap
-  esp_lcd_panel_draw_bitmap(panel, 0, 0, kWidth, kHeight, framebuffers[index]);
-  pendingFb = index;
-}
-
-// Waits until the queued framebuffer (if any) is on screen.
-void waitForQueuedFb() {
-  if (pendingFb < 0) return;
-  xSemaphoreTake(vsyncSem, pdMS_TO_TICKS(50));
-  shownFb = pendingFb;
-  pendingFb = -1;
-}
-
-// LVGL draws straight into the hidden framebuffer, so there's nothing to copy:
-// once the frame is complete, show that buffer and wait for the swap, after
-// which the other one is free to draw into.
-void flushDisplay(lv_display_t *display, const lv_area_t *, uint8_t *pxMap) {
-  if (lv_display_flush_is_last(display)) {
-    queueFb(pxMap == framebuffers[0] ? 0 : 1);
-    waitForQueuedFb();
-  }
+void flushDisplay(lv_display_t *display, const lv_area_t *area, uint8_t *pxMap) {
+  panel->draw16bitRGBBitmap(area->x1, area->y1, reinterpret_cast<uint16_t *>(pxMap),
+                            lv_area_get_width(area), lv_area_get_height(area));
   lv_display_flush_ready(display);
 }
 
 // ---------------------------------------------------------------------------
-// Touch
+// Touch (CST816D)
 
 // While set, LVGL is told "no touch" until the finger lifts: used when a touch
 // wakes a dimmed screen (so it can't press whatever was under it) and when a
@@ -183,7 +108,7 @@ void readTouch(lv_indev_t *, lv_indev_data_t *data) {
     return;
   }
   // Ignore jitter of a few pixels so held buttons don't redraw constantly.
-  if (stableX < 0 || abs(x - stableX) >= 4 || abs(y - stableY) >= 4) {
+  if (stableX < 0 || abs(x - stableX) >= 3 || abs(y - stableY) >= 3) {
     stableX = x;
     stableY = y;
   }
@@ -192,80 +117,82 @@ void readTouch(lv_indev_t *, lv_indev_data_t *data) {
   data->state = LV_INDEV_STATE_PRESSED;
 }
 
+void initTouch() {
+  pinMode(kPinTouchReset, OUTPUT);
+  digitalWrite(kPinTouchReset, LOW);
+  delay(20);
+  digitalWrite(kPinTouchReset, HIGH);
+  delay(60);
+  // DisAutoSleep: otherwise the controller naps after a few seconds and the
+  // first touch only wakes it.
+  writeReg(kAddrTouch, 0xFE, 0x01);
+}
+
 // ---------------------------------------------------------------------------
-// Rotary encoder and button
+// Knob
 
 QueueHandle_t inputQueue;
-std::atomic<uint32_t> rotationCount{0};
 
 void pushInput(Input type) {
   const InputEvent ev{type, millis()};
   xQueueSend(inputQueue, &ev, 0);
 }
 
-// Sampled from a task rather than an ISR: the EC28A contacts bounce enough that
-// edge interrupts double-count, and 2 ms polling is plenty for a hand-turned knob.
-// Each detent toggles A once (high on one click, low on the next), so both
-// edges count. B != A after an edge means counter-clockwise either way.
-void encoderTask(void *) {
-  int stableA = digitalRead(kPinEncA);
-  int lastSample = stableA;
+// Sampled every 1 ms rather than edge-triggered: the edges ring, so counting
+// them double-counts, and the lines occasionally dip together for a moment.
+// A level only counts once it has held for two samples, and a detent is the
+// first settled state with exactly one line low after both were high.
+void knobTask(void *) {
+  constexpr uint8_t kIdle = 0b11;  // bit 1 = CW line, bit 0 = CCW line; high = idle
+  constexpr uint8_t kCw = 0b01;
+  constexpr uint8_t kCcw = 0b10;
+  constexpr int kStableSamples = 2;
+
+  uint8_t candidate = kIdle;
+  int count = kStableSamples;
+  bool armed = true;  // cleared by a detent until the knob returns to idle
   for (;;) {
-    const int a = digitalRead(kPinEncA);
-    // Debounce: accept a new level only once it reads the same twice in a row.
-    if (a == lastSample && a != stableA) {
-      stableA = a;
-      rotationCount++;
-      const bool ccw = digitalRead(kPinEncB) != a;
-      pushInput((ccw != ENCODER_REVERSE) ? Input::RotateCcw : Input::RotateCw);
+    const uint8_t now = (digitalRead(kPinKnobCw) ? 0b10 : 0) | (digitalRead(kPinKnobCcw) ? 0b01 : 0);
+    if (now != candidate) {
+      candidate = now;
+      count = 1;
+    } else if (count < kStableSamples && ++count == kStableSamples) {
+      if (candidate == kIdle) {
+        armed = true;
+      } else if (armed && (candidate == kCw || candidate == kCcw)) {
+        armed = false;
+        const bool cw = (candidate == kCw) != ENCODER_REVERSE;
+        pushInput(cw ? Input::RotateCw : Input::RotateCcw);
+      }
     }
-    lastSample = a;
-    vTaskDelay(pdMS_TO_TICKS(2));
+    vTaskDelay(1);
   }
 }
 
-void pollButton() {
-  static uint8_t raw = HIGH;
-  static uint8_t stable = HIGH;
-  static uint32_t rawChangedMs = 0;
-  static uint32_t pressedMs = 0;
-  static uint32_t releasedMs = 0;
-  static uint32_t rotationAtPress = 0;
-  static uint8_t clicks = 0;
-  static bool longFired = false;
+// ---------------------------------------------------------------------------
+// Haptics (DRV2605L driving a linear resonant actuator)
 
-  const uint8_t sample = expander.digitalRead(kExpEncoderButton, true);
-  const uint32_t now = millis();
+bool hapticReady = false;
 
-  if (sample != raw) {
-    raw = sample;
-    rawChangedMs = now;
-  }
-  if (raw != stable && now - rawChangedMs >= 30) {
-    stable = raw;
-    if (stable == LOW) {
-      pressedMs = now;
-      longFired = false;
-      rotationAtPress = rotationCount;
-    } else if (!longFired && rotationCount == rotationAtPress) {
-      // Only count presses where the knob wasn't turned at the same time.
-      clicks++;
-      releasedMs = now;
-    }
-  }
+void initHaptics() {
+  if (!HAPTICS) return;
+  pinMode(kPinHapticEnable, OUTPUT);
+  digitalWrite(kPinHapticEnable, HIGH);
+  delay(2);
 
-  if (stable == LOW && !longFired && now - pressedMs >= BUTTON_LONG_PRESS_MS) {
-    longFired = true;
-    clicks = 0;
-    pushInput(Input::LongPress);
+  Wire.beginTransmission(kAddrHaptic);
+  if (Wire.endTransmission() != 0) {
+    Serial.println("[board] haptic driver not found");
+    return;
   }
-  if (clicks >= 2) {
-    clicks = 0;
-    pushInput(Input::DoubleClick);
-  } else if (clicks == 1 && stable == HIGH && now - releasedMs >= BUTTON_DOUBLE_CLICK_MS) {
-    clicks = 0;
-    pushInput(Input::Click);
-  }
+  // Never write MODE = 0x80 (device reset): on this board the chip drops off
+  // its address until the next power cycle.
+  writeReg(kAddrHaptic, 0x01, 0x00);  // MODE: out of standby, internal trigger
+  writeReg(kAddrHaptic, 0x1A, 0xB6);  // FEEDBACK: LRA, otherwise the defaults
+  writeReg(kAddrHaptic, 0x03, 0x06);  // LIBRARY: the LRA effect library
+  writeReg(kAddrHaptic, 0x04, HAPTIC_EFFECT);  // sequence: one effect...
+  writeReg(kAddrHaptic, 0x05, 0x00);           // ...then stop
+  hapticReady = true;
 }
 
 // ---------------------------------------------------------------------------
@@ -279,41 +206,20 @@ uint8_t backlightTarget = BACKLIGHT_ACTIVE;
 void begin() {
   inputQueue = xQueueCreate(32, sizeof(InputEvent));
 
-  Wire.begin(kPinSda, kPinScl);
-  expander.pinMode(kExpTouchReset, OUTPUT);
-  expander.pinMode(kExpTouchInt, OUTPUT);
-  expander.pinMode(kExpLcdPower, OUTPUT);
-  expander.pinMode(kExpLcdReset, OUTPUT);
-  expander.pinMode(kExpEncoderButton, INPUT_PULLUP);
-  if (!expander.begin()) Serial.println("[board] PCF8574 not found");
+  ledcAttach(kPinBacklight, 20000, 8);
+  ledcWrite(kPinBacklight, 0);
 
-  // Panel power + reset.
-  expander.digitalWrite(kExpLcdPower, HIGH);
-  delay(100);
-  expander.digitalWrite(kExpLcdReset, HIGH);
-  delay(100);
-  expander.digitalWrite(kExpLcdReset, LOW);
-  delay(120);
-  expander.digitalWrite(kExpLcdReset, HIGH);
-  delay(120);
+  Wire.begin(kPinSda, kPinScl, 300000);
+  initTouch();
+  initHaptics();
 
-  // Touch reset.
-  expander.digitalWrite(kExpTouchReset, HIGH);
-  delay(100);
-  expander.digitalWrite(kExpTouchReset, LOW);
-  delay(120);
-  expander.digitalWrite(kExpTouchReset, HIGH);
-  delay(120);
-  expander.digitalWrite(kExpTouchInt, HIGH);
-  delay(120);
+  if (!panel->begin(80000000)) Serial.println("[board] panel init failed");
+  panel->fillScreen(0x0000);
 
-  vsyncSem = xSemaphoreCreateBinary();
-  initPanel();
+  drawBuf = static_cast<uint16_t *>(heap_caps_malloc(kFrameBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
 
-  if (!touch.begin(&Wire, kAddrTouch)) Serial.println("[board] touch controller not found");
-
-  pinMode(kPinEncA, INPUT);
-  pinMode(kPinEncB, INPUT);
+  pinMode(kPinKnobCw, INPUT_PULLUP);
+  pinMode(kPinKnobCcw, INPUT_PULLUP);
 
   lv_init();
   lv_tick_set_cb([]() -> uint32_t { return millis(); });
@@ -321,30 +227,21 @@ void begin() {
   lv_display_t *display = lv_display_create(kWidth, kHeight);
   lv_display_set_color_format(display, LV_COLOR_FORMAT_RGB565);
   lv_display_set_flush_cb(display, flushDisplay);
-  // Direct mode: LVGL draws only what changed, straight into two of the
-  // panel's framebuffers, and keeps them in sync itself.
-  lv_display_set_buffers(display, framebuffers[0], framebuffers[1], kFrameBytes,
-                         LV_DISPLAY_RENDER_MODE_DIRECT);
+  // Partial mode: only changed areas are rendered and sent to the panel.
+  lv_display_set_buffers(display, drawBuf, nullptr, kFrameBytes, LV_DISPLAY_RENDER_MODE_PARTIAL);
 
   lv_indev_t *touchIndev = lv_indev_create();
   lv_indev_set_type(touchIndev, LV_INDEV_TYPE_POINTER);
   lv_indev_set_read_cb(touchIndev, readTouch);
   lv_indev_set_display(touchIndev, display);
 
-  ledcAttach(kPinBacklight, 5000, 8);
-  ledcWrite(kPinBacklight, 0);
-  // Elecrow's reference sketch releases this line once the panel is running.
-  expander.digitalWrite(kExpLcdPower, LOW);
-
-  xTaskCreatePinnedToCore(encoderTask, "encoder", 2048, nullptr, 2, nullptr, 0);
+  xTaskCreatePinnedToCore(knobTask, "knob", 2048, nullptr, 2, nullptr, 0);
 
   Serial.printf("[board] ready. internal RAM free %u, PSRAM free %u\n",
                 heap_caps_get_free_size(MALLOC_CAP_INTERNAL), heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
 }
 
 void poll() {
-  pollButton();
-
   // Fade the backlight a few steps per loop.
   if (backlightLevel != backlightTarget) {
     const int diff = int(backlightTarget) - int(backlightLevel);
@@ -358,14 +255,14 @@ bool nextInput(InputEvent &out) {
   return xQueueReceive(inputQueue, &out, 0) == pdTRUE;
 }
 
+void click() {
+  if (hapticReady) writeReg(kAddrHaptic, 0x0C, 0x01);  // GO
+}
+
 void slideFrame(const uint16_t *left, const uint16_t *right, uint32_t strideBytes, int offset) {
   offset = constrain(offset, 0, kWidth);
 
-  // Compose into a buffer that's neither on screen nor queued, so this
-  // overlaps the wait for the previous frame's vsync.
-  int target = 0;
-  while (target == shownFb || target == pendingFb) ++target;
-  auto *dst = static_cast<uint16_t *>(framebuffers[target]);
+  uint16_t *dst = drawBuf;
   const size_t leftBytes = (kWidth - offset) * 2;
   const size_t rightBytes = offset * 2;
   const auto *l = reinterpret_cast<const uint8_t *>(left) + offset * 2;
@@ -377,30 +274,29 @@ void slideFrame(const uint16_t *left, const uint16_t *right, uint32_t strideByte
     l += strideBytes;
     r += strideBytes;
   }
-
-  waitForQueuedFb();  // the previous frame gets its full vsync on screen
-  queueFb(target);
+  panel->draw16bitRGBBitmap(0, 0, drawBuf, kWidth, kHeight);
 }
 
 void endSlide() {
-  waitForQueuedFb();
-
-  // LVGL's next frame goes into its "active" buffer, which mustn't be the one
-  // on screen. Buffer 2 is never LVGL's, so park the current frame there.
-  lv_draw_buf_t *active = lv_display_get_buf_active(lv_display_get_default());
-  if (active && active->data == framebuffers[shownFb]) {
-    memcpy(framebuffers[2], framebuffers[shownFb], kFrameBytes);
-    queueFb(2);
-    waitForQueuedFb();
-  }
+  // The slide drew over LVGL's buffer and the screen, so have it redraw both.
   lv_obj_invalidate(lv_screen_active());
 }
 
 bool readTouchPoint(int16_t &x, int16_t &y) {
-  if (!touch.touched()) return false;
-  const CST_TS_Point p = touch.getPoint(0);
-  x = constrain(p.x, 0, kWidth - 1);
-  y = constrain(p.y - 20, 0, kHeight - 1);  // panel offset per Elecrow
+  // Finger count, then X high/low, Y high/low.
+  Wire.beginTransmission(kAddrTouch);
+  Wire.write(0x02);
+  if (Wire.endTransmission(false) != 0 || Wire.requestFrom(kAddrTouch, uint8_t(5)) != 5) return false;
+  uint8_t d[5];
+  for (uint8_t &b : d) b = Wire.read();
+  if ((d[0] & 0x0F) == 0) return false;
+
+  const int16_t rawX = ((d[1] & 0x0F) << 8) | d[2];
+  const int16_t rawY = ((d[3] & 0x0F) << 8) | d[4];
+  // The controller reports in the panel's own frame, so it needs the same
+  // half turn as the picture.
+  x = constrain(SCREEN_FLIP ? kWidth - 1 - rawX : rawX, 0, kWidth - 1);
+  y = constrain(SCREEN_FLIP ? kHeight - 1 - rawY : rawY, 0, kHeight - 1);
   return true;
 }
 
