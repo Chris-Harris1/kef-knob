@@ -90,6 +90,7 @@ uint32_t sourceTouchedMs = 0;
 uint32_t powerTouchedMs = 0;
 bool limitEnabled = false;
 int limitValue = 100;
+bool sourceRefreshNeeded = false;  // set when the speaker woke or started playing by itself
 
 JsonDocument valueFilter;  // for getData: [ <value> ]
 JsonDocument eventFilter;  // for pollQueue: [ {path, itemValue: <value>} ]
@@ -177,7 +178,9 @@ void applyValue(const char *path, JsonVariantConst v) {
     }
 
   } else if (strcmp(path, kPathSource) == 0) {
-    const Source source = parseSource(v["kefPhysicalSource"] | "");
+    const char *api = v["kefPhysicalSource"] | "";
+    Serial.printf("[kef] source: %s\n", api);
+    const Source source = parseSource(api);
     if (source == Source::Unknown) return;
     if (pending.source != Source::Unknown || pending.powerOn) return;
     if (recent(powerTouchedMs, kPowerGuardMs)) return;
@@ -197,11 +200,15 @@ void applyValue(const char *path, JsonVariantConst v) {
 
   } else if (strcmp(path, kPathStatus) == 0) {
     const char *status = v["kefSpeakerStatus"] | "";
+    Serial.printf("[kef] status: %s\n", status);
     if (!*status || recent(powerTouchedMs, kPowerGuardMs)) return;
     const bool on = strcmp(status, "standby") != 0;
     if (on != state.poweredOn) {
       state.poweredOn = on;
       markChanged(true);
+      // Something else (e.g. a phone casting) woke the speaker. It doesn't
+      // always send a source event too, so ask for the source directly.
+      if (on) sourceRefreshNeeded = true;
     }
 
   } else if (strcmp(path, kPathPlayer) == 0) {
@@ -223,6 +230,9 @@ void applyValue(const char *path, JsonVariantConst v) {
       state.positionStampMs = now;
     }
 
+    // Playback starting from elsewhere can switch the input without a source
+    // event; re-read it so the source chip follows.
+    if (play == PlayState::Playing && state.playState != PlayState::Playing) sourceRefreshNeeded = true;
     state.playState = play;
     copyText(state.title, sizeof(state.title), title);
     copyText(state.artist, sizeof(state.artist), meta["artist"] | "");
@@ -562,6 +572,13 @@ void pollTask(void *) {
     }
     if (refetchAtMs && int32_t(millis() - refetchAtMs) >= 0)
       refetchAtMs = fetchOptional(h) ? 0 : millis() + 5000;
+    bool refreshSource;
+    {
+      Lock lock;
+      refreshSource = sourceRefreshNeeded;
+      sourceRefreshNeeded = false;
+    }
+    if (refreshSource) fetchWithRetry(h, kPathSource);
     if (pollEvents(h, queueId)) {
       failures = 0;
       continue;
