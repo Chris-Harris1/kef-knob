@@ -3,12 +3,14 @@
 #include <Preferences.h>
 #include <lvgl.h>
 
+#include "album_art.h"
 #include "config.h"
 
 LV_FONT_DECLARE(font_volume_100);
 LV_FONT_DECLARE(font_title_24);
 LV_FONT_DECLARE(font_body_18);
 LV_FONT_DECLARE(font_small_14);
+LV_IMAGE_DECLARE(kef_logo);
 
 namespace ui {
 namespace {
@@ -54,6 +56,9 @@ lv_color_t col(uint32_t hex) {
 // Widgets
 
 enum Page : uint8_t { kPageSources, kPageVolume, kPagePlayer, kPageTheme, kPageCount };
+// The pull-down control panel is snapshotted like a page, in the slot after them.
+constexpr int kPanel = kPageCount;
+constexpr int kSnapCount = kPageCount + 1;
 
 struct SourceButton {
   kef::Source source;
@@ -74,23 +79,23 @@ constexpr lv_point_t kRingPos[kSourceCount] = {
     {0, -114}, {99, -57}, {99, 57}, {0, 114}, {-99, 57}, {-99, -57},
 };
 
-lv_obj_t *dots[kPageCount];
+lv_obj_t *dotRow, *dots[kPageCount];
 
 // Pages sit side by side; the active one is on screen at x = 0 and the others
 // just off it (not hidden, so they can still be snapshotted).
-lv_obj_t *content[kPageCount];
+lv_obj_t *content[kSnapCount];
 Page activePage = kPageVolume;
 int pendingPage = -1;  // page change requested from an LVGL callback, run in tick()
 
 // Page snapshots for smooth swipes: while a page is idle it's rendered once
 // into `snap`, and a swipe slides those images (see board::slideFrame) rather
 // than having LVGL redraw every widget on every frame.
-lv_draw_buf_t *snap[kPageCount];
-bool snapStale[kPageCount];  // all set in begin()
-uint32_t staleSinceMs[kPageCount];
+lv_draw_buf_t *snap[kSnapCount];
+bool snapStale[kSnapCount];  // all set in begin()
+uint32_t staleSinceMs[kSnapCount];
 constexpr uint32_t kSnapshotDelayMs = 250;  // let a page settle before re-rendering it
 
-void markStale(Page page) {
+void markStale(int page) {
   if (!snapStale[page]) staleSinceMs[page] = millis();
   snapStale[page] = true;
 }
@@ -103,19 +108,45 @@ lv_obj_t *powerBtn, *powerIcon;
 lv_obj_t *progressArc, *playerStatus, *titleLabel, *artistLabel, *albumLabel;
 lv_obj_t *prevBtn, *playBtn, *nextBtn, *playBtnIcon, *timeLabel;
 
+// Darkened cover art behind the player. Two descriptors, alternated, so LVGL
+// never mistakes a new picture for the one it already has.
+lv_obj_t *artImage;
+lv_image_dsc_t artDsc[2];
+int artSlot = 0;
+bool hasArt = false;
+
+// Pull-down control panel. It sits just above the screen when closed.
+struct PanelSource {
+  lv_obj_t *btn, *iconLabel, *nameLabel;
+} panelSources[kSourceCount];
+lv_obj_t *panelMuteBtn, *panelMuteIcon, *panelMuteLabel;
+lv_obj_t *panelCaption, *brightSlider;
+bool panelOpen = false;
+int pendingPanel = -1;  // open (1) or close (0) requested from an LVGL callback, run in tick()
+
 lv_obj_t *standbyOverlay, *standbyName, *wakeIcon;
 lv_obj_t *connOverlay, *connTitle, *connDetail, *spinner;
 
 lv_obj_t *toast, *toastIcon, *toastLabel;
 uint32_t toastHideAt = 0;
 
+lv_obj_t *updateOverlay, *updateArc, *updateLabel;
+uint32_t updateHideAt = 0;
+
 lv_obj_t *themeSwatches[kThemeCount];
 lv_obj_t *themeChecks[kThemeCount];
 lv_obj_t *themeName;
+// Screen brightness from the control panel's slider. Kept above the dim level
+// so a dimmed screen is always darker than an active one.
+constexpr uint8_t kMinBrightness = 30;
+static_assert(kMinBrightness > BACKLIGHT_DIM, "the dimmed screen must be darker than the dimmest setting");
+uint8_t brightness = BACKLIGHT_ACTIVE;
+
 Preferences prefs;
-uint32_t saveThemeAtMs = 0;  // debounced so turning the knob doesn't wear the flash
+uint32_t saveSettingsAtMs = 0;  // debounced so turning the knob doesn't wear the flash
 
 void applyTheme(int index, bool save);
+void setPanel(bool open);
 
 kef::State shown;
 bool haveState = false;
@@ -227,6 +258,14 @@ void renderVolume() {
   setText(muteIcon, muted ? LV_SYMBOL_MUTE : LV_SYMBOL_VOLUME_MAX);
   lv_obj_set_style_bg_color(muteBtn, col(muted ? accent : kSurface), 0);
   lv_obj_set_style_text_color(muteIcon, col(muted ? onAccent : kText), 0);
+
+  markStale(kPanel);
+  setText(panelMuteIcon, muted ? LV_SYMBOL_MUTE : LV_SYMBOL_VOLUME_MAX);
+  setText(panelMuteLabel, muted ? "Muted" : "Mute");
+  lv_obj_set_style_bg_color(panelMuteBtn, col(muted ? accent : kSurface), 0);
+  lv_obj_set_style_bg_color(panelMuteBtn, col(muted ? accentPressed : kSurfacePressed), LV_STATE_PRESSED);
+  lv_obj_set_style_text_color(panelMuteIcon, col(muted ? onAccent : kText), 0);
+  lv_obj_set_style_text_color(panelMuteLabel, col(muted ? onAccent : kText), 0);
 }
 
 void renderSource() {
@@ -236,12 +275,17 @@ void renderSource() {
   setText(chipIcon, sourceIcon(src));
   setText(chipLabel, src == kef::Source::Unknown ? "Source" : kef::sourceLabel(src));
 
-  for (auto &b : sourceButtons) {
-    const bool active = shown.poweredOn && b.source == src;
-    lv_obj_set_style_bg_color(b.btn, col(active ? accent : kSurface), 0);
-    lv_obj_set_style_bg_color(b.btn, col(active ? accentPressed : kSurfacePressed), LV_STATE_PRESSED);
-    lv_obj_set_style_text_color(b.iconLabel, col(active ? onAccent : kText), 0);
-    lv_obj_set_style_text_color(b.nameLabel, col(active ? onAccent : kTextDim), 0);
+  markStale(kPanel);
+  for (int i = 0; i < kSourceCount; ++i) {
+    const bool active = shown.poweredOn && sourceButtons[i].source == src;
+    for (lv_obj_t *btn : {sourceButtons[i].btn, panelSources[i].btn}) {
+      lv_obj_set_style_bg_color(btn, col(active ? accent : kSurface), 0);
+      lv_obj_set_style_bg_color(btn, col(active ? accentPressed : kSurfacePressed), LV_STATE_PRESSED);
+    }
+    for (lv_obj_t *icon : {sourceButtons[i].iconLabel, panelSources[i].iconLabel})
+      lv_obj_set_style_text_color(icon, col(active ? onAccent : kText), 0);
+    for (lv_obj_t *name : {sourceButtons[i].nameLabel, panelSources[i].nameLabel})
+      lv_obj_set_style_text_color(name, col(active ? onAccent : kTextDim), 0);
   }
   lv_obj_set_style_text_color(powerIcon, col(shown.poweredOn ? accent : kTextFaint), 0);
 }
@@ -274,6 +318,21 @@ void renderPlayer() {
   setEnabled(nextBtn, shown.canSkip);
   // The play triangle looks off-centre without a nudge.
   lv_obj_align(playBtnIcon, LV_ALIGN_CENTER, playing ? 0 : 2, 0);
+
+  // The faintest grey gets lost over a picture.
+  for (lv_obj_t *label : {playerStatus, albumLabel, timeLabel})
+    lv_obj_set_style_text_color(label, col(hasArt ? kTextDim : kTextFaint), 0);
+}
+
+void showArt(const uint16_t *pixels) {
+  hasArt = pixels != nullptr;
+  if (hasArt) {
+    artSlot ^= 1;
+    artDsc[artSlot].data = reinterpret_cast<const uint8_t *>(pixels);
+    lv_image_set_src(artImage, &artDsc[artSlot]);
+  }
+  setHidden(artImage, !hasArt);
+  renderPlayer();  // label contrast; also marks the page for a new snapshot
 }
 
 void renderProgress() {
@@ -315,7 +374,7 @@ void refreshSnapshots() {
   lv_indev_t *touch = lv_indev_get_next(nullptr);
   if (touch && lv_indev_get_state(touch) == LV_INDEV_STATE_PRESSED) return;
   const uint32_t now = millis();
-  for (int i = 0; i < kPageCount; ++i) {
+  for (int i = 0; i < kSnapCount; ++i) {
     if (snapStale[i] && now - staleSinceMs[i] >= kSnapshotDelayMs) {
       takeSnapshot(i);
       return;
@@ -327,15 +386,24 @@ void renderOverlays() {
   const bool connecting = !shown.wifiConnected || !shown.reachable;
   setHidden(connOverlay, !connecting);
   if (connecting) {
-    setText(connTitle, shown.wifiConnected ? "Looking for speakers" : "Connecting to Wi-Fi");
-    setText(connDetail, shown.wifiConnected ? KEF_HOST : WIFI_SSID);
+    if (!shown.wifiConnected) {
+      setText(connTitle, "Connecting to Wi-Fi");
+      setText(connDetail, WIFI_SSID);
+    } else if (shown.searching) {
+      setText(connTitle, "Searching for speakers");
+      setText(connDetail, shown.searchSubnet);
+    } else {
+      setText(connTitle, "Looking for speakers");
+      setText(connDetail, shown.host);
+    }
   }
   setHidden(standbyOverlay, connecting || shown.poweredOn);
+  if (connecting || !shown.poweredOn) setPanel(false);  // an overlay now covers it
   setText(standbyName, *shown.speakerName ? shown.speakerName : "KEF LS50 Wireless II");
 }
 
 void showToast() {
-  if (activePage == kPageVolume) return;
+  if (activePage == kPageVolume && !panelOpen) return;
   setHidden(toast, false);
   toastHideAt = millis() + kToastMs;
 }
@@ -361,7 +429,10 @@ void changeVolume(int direction, uint32_t timeMs) {
   const uint32_t gap = timeMs - lastDetentMs;
   lastDetentMs = timeMs;
   const int step = gap < 30 ? 3 : gap < 70 ? 2 : 1;
-  kef::setVolume(kef::snapshot().volume + direction * step);
+  const kef::State now = kef::snapshot();
+  const int volume = constrain(now.volume + direction * step, 0, now.maxVolume);
+  if (volume != now.volume) board::detent();  // silent at the ends, like a stop
+  kef::setVolume(volume);
   showToast();
 }
 
@@ -401,11 +472,19 @@ void buildVolumePage(lv_obj_t *tile) {
   lv_obj_set_style_pad_column(chip, 8, 0);
   lv_obj_set_flex_flow(chip, LV_FLEX_FLOW_ROW);
   lv_obj_set_flex_align(chip, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-  lv_obj_align(chip, LV_ALIGN_CENTER, 0, -93);
+  lv_obj_align(chip, LV_ALIGN_CENTER, 0, -74);
   chipIcon = makeLabel(chip, &lv_font_montserrat_16, accent, LV_SYMBOL_WIFI);
   chipLabel = makeLabel(chip, &lv_font_montserrat_16, kText, "Source");
   addHaptic(chip);
   lv_obj_add_event_cb(chip, [](lv_event_t *) { goToPage(kPageSources); }, LV_EVENT_CLICKED, nullptr);
+
+  // Logo above the source chip. It's alpha-only, so it's drawn in the recolour.
+  lv_obj_t *logo = lv_image_create(tile);
+  lv_image_set_src(logo, &kef_logo);
+  // 50% grey: its heavy strokes look brighter than text of the same colour.
+  lv_obj_set_style_image_recolor(logo, col(0x808080), 0);
+  lv_obj_set_style_image_recolor_opa(logo, LV_OPA_COVER, 0);
+  lv_obj_align(logo, LV_ALIGN_CENTER, 0, -116);
 
   volNumber = makeLabel(tile, &font_volume_100, kText, "--");
   lv_obj_align(volNumber, LV_ALIGN_CENTER, 0, 2);
@@ -447,6 +526,20 @@ void buildSourcesPage(lv_obj_t *tile) {
 }
 
 void buildPlayerPage(lv_obj_t *tile) {
+  // First, so everything else draws on top of it.
+  artImage = lv_image_create(tile);
+  lv_obj_set_size(artImage, art::kSize, art::kSize);
+  lv_obj_center(artImage);
+  lv_obj_add_flag(artImage, LV_OBJ_FLAG_HIDDEN);
+  for (lv_image_dsc_t &d : artDsc) {
+    d.header.magic = LV_IMAGE_HEADER_MAGIC;
+    d.header.cf = LV_COLOR_FORMAT_RGB565;
+    d.header.w = art::kSize;
+    d.header.h = art::kSize;
+    d.header.stride = art::kSize * 2;
+    d.data_size = art::kSize * art::kSize * 2;
+  }
+
   progressArc = lv_arc_create(tile);
   lv_obj_set_size(progressArc, 352, 352);
   lv_obj_center(progressArc);
@@ -530,15 +623,116 @@ void buildThemePage(lv_obj_t *page) {
   lv_obj_align(themeName, LV_ALIGN_CENTER, 0, 8);
 }
 
+lv_obj_t *makePill(lv_obj_t *parent, const char *icon, const char *text, lv_obj_t **iconOut,
+                   lv_obj_t **labelOut) {
+  lv_obj_t *b = makeCircleButton(parent, 48, kSurface, kSurfacePressed);
+  lv_obj_set_width(b, 120);
+  lv_obj_set_style_pad_column(b, 8, 0);
+  lv_obj_set_flex_flow(b, LV_FLEX_FLOW_ROW);
+  lv_obj_set_flex_align(b, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+  lv_obj_t *i = makeLabel(b, &lv_font_montserrat_20, kText, icon);
+  lv_obj_t *l = makeLabel(b, &font_body_18, kText, text);
+  if (iconOut) *iconOut = i;
+  if (labelOut) *labelOut = l;
+  return b;
+}
+
+// Control panel, pulled down from any page: standby, mute, brightness and
+// every source. Picking a source closes it; so does swiping up or tapping the
+// handle.
+void buildPanel(lv_obj_t *panel) {
+  lv_obj_add_flag(panel, LV_OBJ_FLAG_CLICKABLE);  // swallow touches meant for the page underneath
+  // A line along its lower edge, seen while it slides over a page.
+  lv_obj_set_style_border_side(panel, LV_BORDER_SIDE_BOTTOM, 0);
+  lv_obj_set_style_border_width(panel, 2, 0);
+  lv_obj_set_style_border_color(panel, col(kTrack), 0);
+
+  // The battery level, a bolt while on USB, or "CONTROLS" (see renderSupply).
+  panelCaption = makeLabel(panel, &lv_font_montserrat_12, kTextFaint, "CONTROLS");
+  lv_obj_set_style_text_letter_space(panelCaption, 3, 0);
+  lv_obj_align(panelCaption, LV_ALIGN_CENTER, 0, -146);
+
+  lv_obj_t *standbyBtn = makePill(panel, LV_SYMBOL_POWER, "Standby", nullptr, nullptr);
+  lv_obj_align(standbyBtn, LV_ALIGN_CENTER, -64, -104);
+  lv_obj_add_event_cb(
+      standbyBtn,
+      [](lv_event_t *) {
+        kef::standby();
+        pendingPanel = 0;
+      },
+      LV_EVENT_CLICKED, nullptr);
+
+  panelMuteBtn = makePill(panel, LV_SYMBOL_VOLUME_MAX, "Mute", &panelMuteIcon, &panelMuteLabel);
+  lv_obj_align(panelMuteBtn, LV_ALIGN_CENTER, 64, -104);
+  lv_obj_add_event_cb(panelMuteBtn, [](lv_event_t *) { kef::setMuted(!shown.muted); }, LV_EVENT_CLICKED,
+                      nullptr);
+
+  // Screen brightness, applied live and saved once you let go.
+  lv_obj_t *brightIcon = makeLabel(panel, &lv_font_montserrat_16, kTextDim, LV_SYMBOL_EYE_OPEN);
+  lv_obj_align(brightIcon, LV_ALIGN_CENTER, -112, -50);
+  brightSlider = lv_slider_create(panel);
+  lv_obj_set_size(brightSlider, 190, 10);
+  lv_obj_align(brightSlider, LV_ALIGN_CENTER, 14, -50);
+  lv_slider_set_range(brightSlider, kMinBrightness, 255);
+  lv_slider_set_value(brightSlider, brightness, LV_ANIM_OFF);
+  lv_obj_set_ext_click_area(brightSlider, 16);
+  lv_obj_set_style_bg_color(brightSlider, col(kTrack), LV_PART_MAIN);
+  lv_obj_set_style_bg_opa(brightSlider, LV_OPA_COVER, LV_PART_MAIN);
+  lv_obj_set_style_bg_color(brightSlider, col(kText), LV_PART_KNOB);
+  lv_obj_set_style_pad_all(brightSlider, 6, LV_PART_KNOB);
+  lv_obj_set_style_shadow_width(brightSlider, 0, LV_PART_KNOB);
+  lv_obj_add_event_cb(
+      brightSlider,
+      [](lv_event_t *) {
+        brightness = uint8_t(lv_slider_get_value(brightSlider));
+        saveSettingsAtMs = millis() + 1000;
+      },
+      LV_EVENT_VALUE_CHANGED, nullptr);
+
+  // Sources in two rows of three, in the same order as the Sources page.
+  for (int i = 0; i < kSourceCount; ++i) {
+    PanelSource &p = panelSources[i];
+    p.btn = makeCircleButton(panel, 70, kSurface, kSurfacePressed);
+    lv_obj_align(p.btn, LV_ALIGN_CENTER, (i % 3 - 1) * 84, i < 3 ? 6 : 84);
+    p.iconLabel = makeLabel(p.btn, &lv_font_montserrat_20, kText, sourceButtons[i].icon);
+    lv_obj_align(p.iconLabel, LV_ALIGN_CENTER, 0, -8);
+    p.nameLabel = makeLabel(p.btn, &lv_font_montserrat_12, kTextDim, kef::sourceLabel(sourceButtons[i].source));
+    lv_obj_align(p.nameLabel, LV_ALIGN_CENTER, 0, 16);
+    lv_obj_add_event_cb(
+        p.btn,
+        [](lv_event_t *e) {
+          kef::setSource(sourceButtons[int(intptr_t(lv_event_get_user_data(e)))].source);
+          pendingPanel = 0;
+        },
+        LV_EVENT_CLICKED, (void *)intptr_t(i));
+  }
+
+  // Handle: a bar with a generous invisible tap area around it.
+  lv_obj_t *handle = lv_button_create(panel);
+  lv_obj_remove_style_all(handle);
+  lv_obj_set_size(handle, 120, 30);
+  lv_obj_align(handle, LV_ALIGN_CENTER, 0, 150);
+  addHaptic(handle);
+  lv_obj_add_event_cb(handle, [](lv_event_t *) { pendingPanel = 0; }, LV_EVENT_CLICKED, nullptr);
+  lv_obj_t *bar = lv_obj_create(handle);
+  lv_obj_remove_style_all(bar);
+  lv_obj_remove_flag(bar, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_set_size(bar, 44, 5);
+  lv_obj_set_style_radius(bar, LV_RADIUS_CIRCLE, 0);
+  lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, 0);
+  lv_obj_set_style_bg_color(bar, col(kTextFaint), 0);
+  lv_obj_center(bar);
+}
+
 void buildPageDots() {
-  lv_obj_t *row = lv_obj_create(lv_layer_top());
+  lv_obj_t *row = dotRow = lv_obj_create(lv_layer_top());
   lv_obj_remove_style_all(row);
   lv_obj_remove_flag(row, LV_OBJ_FLAG_CLICKABLE);
   lv_obj_set_size(row, LV_SIZE_CONTENT, 6);
   lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
   lv_obj_set_flex_align(row, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
   lv_obj_set_style_pad_column(row, 6, 0);
-  lv_obj_align(row, LV_ALIGN_BOTTOM_MID, 0, -10);
+  lv_obj_align(row, LV_ALIGN_BOTTOM_MID, 0, -18);  // clear of the player's progress ring
   for (auto &dot : dots) {
     dot = lv_obj_create(row);
     lv_obj_remove_style_all(dot);
@@ -597,6 +791,25 @@ void buildOverlays() {
   lv_obj_align(connTitle, LV_ALIGN_CENTER, 0, 30);
   connDetail = makeLabel(connOverlay, &font_small_14, kTextFaint);
   lv_obj_align(connDetail, LV_ALIGN_CENTER, 0, 54);
+
+  // Firmware update over Wi-Fi: covers everything until the knob restarts.
+  updateOverlay = makeOverlay();
+  updateArc = lv_arc_create(updateOverlay);
+  lv_obj_set_size(updateArc, 160, 160);
+  lv_obj_align(updateArc, LV_ALIGN_CENTER, 0, -14);
+  lv_arc_set_rotation(updateArc, 270);
+  lv_arc_set_bg_angles(updateArc, 0, 360);
+  lv_arc_set_range(updateArc, 0, 100);
+  lv_obj_remove_style(updateArc, nullptr, LV_PART_KNOB);
+  lv_obj_remove_flag(updateArc, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_set_style_arc_width(updateArc, 8, LV_PART_MAIN);
+  lv_obj_set_style_arc_color(updateArc, col(kTrack), LV_PART_MAIN);
+  lv_obj_set_style_arc_width(updateArc, 8, LV_PART_INDICATOR);
+  updateLabel = makeLabel(updateOverlay, &font_title_24, kText);
+  lv_obj_align(updateLabel, LV_ALIGN_CENTER, 0, -14);
+  lv_obj_t *updateCaption = makeLabel(updateOverlay, &font_small_14, kTextFaint, "Updating firmware");
+  lv_obj_align(updateCaption, LV_ALIGN_CENTER, 0, 96);
+  lv_obj_add_flag(updateOverlay, LV_OBJ_FLAG_HIDDEN);
 }
 
 // ---------------------------------------------------------------------------
@@ -630,6 +843,8 @@ void applyTheme(int index, bool save) {
   lv_obj_set_style_text_color(toastIcon, col(accent), 0);
   lv_obj_set_style_text_color(wakeIcon, col(accent), 0);
   lv_obj_set_style_arc_color(spinner, col(accent), LV_PART_INDICATOR);
+  lv_obj_set_style_arc_color(updateArc, col(accent), LV_PART_INDICATOR);
+  lv_obj_set_style_bg_color(brightSlider, col(accent), LV_PART_INDICATOR);
 
   // Widgets whose colour depends on state.
   renderVolume();
@@ -637,22 +852,82 @@ void applyTheme(int index, bool save) {
   renderPlayer();
   renderDots(activePage);
   renderThemePage();
-  for (int i = 0; i < kPageCount; ++i) markStale(Page(i));
+  for (int i = 0; i < kSnapCount; ++i) markStale(i);
 
-  if (save) saveThemeAtMs = millis() + 1000;
+  if (save) saveSettingsAtMs = millis() + 1000;
 }
 
-void loadTheme() {
+void loadSettings() {
   prefs.begin("kefknob", false);
   themeIndex = prefs.getUChar("theme", UI_DEFAULT_THEME);
   if (themeIndex >= kThemeCount) themeIndex = UI_DEFAULT_THEME;
+  brightness = max(prefs.getUChar("bright", BACKLIGHT_ACTIVE), kMinBrightness);
 }
 
-void saveThemeIfDue() {
-  if (saveThemeAtMs && int32_t(millis() - saveThemeAtMs) >= 0) {
-    saveThemeAtMs = 0;
+void saveSettingsIfDue() {
+  if (saveSettingsAtMs && int32_t(millis() - saveSettingsAtMs) >= 0) {
+    saveSettingsAtMs = 0;
     prefs.putUChar("theme", uint8_t(themeIndex));
+    prefs.putUChar("bright", brightness);
   }
+}
+
+// ---------------------------------------------------------------------------
+// Power
+
+// Rough charge left in a lithium cell. It's read while the knob draws current,
+// so a full cell reads a little under its resting 4.2 V: 4.17 V counts as full.
+int batteryPercent(float volts) {
+  constexpr struct {
+    float volts;
+    int percent;
+  } kCurve[] = {{3.30f, 0}, {3.50f, 10}, {3.60f, 20}, {3.70f, 40}, {3.75f, 50},
+                {3.80f, 60}, {3.90f, 70}, {4.00f, 80}, {4.10f, 90}, {4.17f, 100}};
+  if (volts <= kCurve[0].volts) return 0;
+  for (size_t i = 1; i < sizeof(kCurve) / sizeof(kCurve[0]); ++i) {
+    if (volts < kCurve[i].volts) {
+      const float t = (volts - kCurve[i - 1].volts) / (kCurve[i].volts - kCurve[i - 1].volts);
+      return kCurve[i - 1].percent + int(t * (kCurve[i].percent - kCurve[i - 1].percent));
+    }
+  }
+  return 100;
+}
+
+// The panel's caption: the battery level on battery, a bolt on USB once a
+// battery has been seen (the board can't tell whether it's still charging, or
+// see the cell at all), and "CONTROLS" otherwise.
+void renderSupply() {
+  static bool batterySeen = prefs.getBool("battery", false);
+  char text[32] = "CONTROLS";
+  if (board::onBattery()) {
+    if (!batterySeen) {
+      batterySeen = true;
+      prefs.putBool("battery", true);
+    }
+    const int pct = batteryPercent(board::batteryVolts());
+    const char *icon = pct > 80   ? LV_SYMBOL_BATTERY_FULL
+                       : pct > 55 ? LV_SYMBOL_BATTERY_3
+                       : pct > 30 ? LV_SYMBOL_BATTERY_2
+                       : pct > 10 ? LV_SYMBOL_BATTERY_1
+                                  : LV_SYMBOL_BATTERY_EMPTY;
+    snprintf(text, sizeof(text), "%s %d%%", icon, pct);
+  } else if (batterySeen) {
+    snprintf(text, sizeof(text), "%s CHARGING", LV_SYMBOL_CHARGE);
+  }
+  if (strcmp(lv_label_get_text(panelCaption), text) != 0) {
+    lv_label_set_text(panelCaption, text);
+    markStale(kPanel);
+  }
+}
+
+// Dim, then screen off, then deep sleep, as the knob sits unused.
+void managePower() {
+  const uint32_t idle = lv_display_get_inactive_time(nullptr);
+  const bool dim = idle > DIM_AFTER_MS;
+  const bool off = SCREEN_OFF_AFTER_MS && idle > SCREEN_OFF_AFTER_MS;
+  board::setBacklightTarget(off ? 0 : dim ? BACKLIGHT_DIM : brightness);
+  if (dim) setPanel(false);
+  if (SLEEP_AFTER_MS && idle > SLEEP_AFTER_MS && (SLEEP_ON_USB || board::onBattery())) board::deepSleep();
 }
 
 // ---------------------------------------------------------------------------
@@ -669,8 +944,8 @@ void setPage(Page page) {
 
 // A swipe needs both pages as up-to-date images. The player's clock isn't
 // tracked for staleness, so refresh it whenever music is playing.
-bool readyToSlide(Page a, Page b) {
-  for (Page p : {a, b}) {
+bool readyToSlide(int a, int b) {
+  for (int p : {a, b}) {
     const bool clockMoving = p == kPagePlayer && shown.playState == kef::PlayState::Playing;
     if ((snapStale[p] || clockMoving || !snap[p]) && !takeSnapshot(p)) return false;
   }
@@ -690,14 +965,26 @@ void drawSlide(Page from, int dir, int progress) {
 }
 
 // Eases from one progress value to another, one frame per vsync.
-void animateSlide(Page from, int dir, int fromProgress, int toProgress, uint32_t durationMs) {
+template <typename Draw>
+void animate(int fromProgress, int toProgress, uint32_t durationMs, Draw draw) {
   const uint32_t start = millis();
   for (;;) {
     const float t = min(1.0f, float(millis() - start) / durationMs);
     const float eased = 1.0f - (1.0f - t) * (1.0f - t) * (1.0f - t);  // ease-out cubic
-    drawSlide(from, dir, fromProgress + int((toProgress - fromProgress) * eased));
+    draw(fromProgress + int((toProgress - fromProgress) * eased));
     if (t >= 1.0f) return;
   }
+}
+
+void animateSlide(Page from, int dir, int fromProgress, int toProgress, uint32_t durationMs) {
+  animate(fromProgress, toProgress, durationMs, [&](int p) { drawSlide(from, dir, p); });
+}
+
+// progress: rows of the control panel showing, from 0 (closed) to kScreen (open).
+void drawCover(int progress) {
+  board::coverFrame(reinterpret_cast<const uint16_t *>(snap[activePage]->data),
+                    reinterpret_cast<const uint16_t *>(snap[kPanel]->data), snap[kPanel]->header.stride,
+                    progress);
 }
 
 void finishSlide(Page page) {
@@ -719,6 +1006,31 @@ void slideToPage(Page target) {
   finishSlide(target);
 }
 
+void setPanel(bool open) {
+  if (open == panelOpen) return;
+  panelOpen = open;
+  lv_obj_set_y(content[kPanel], open ? 0 : -kScreen);
+  setHidden(dotRow, open);
+  setHidden(toast, true);
+}
+
+void finishPanel(bool open) {
+  setPanel(open);
+  board::endSlide();  // even if nothing changed, the slide drew over LVGL
+  lv_display_trigger_activity(nullptr);
+}
+
+// Animated open/close (taps on the panel's buttons).
+void slidePanel(bool open) {
+  if (open == panelOpen) return;
+  if (!readyToSlide(activePage, kPanel)) {
+    setPanel(open);
+    return;
+  }
+  animate(open ? 0 : kScreen, open ? kScreen : 0, 240, drawCover);
+  finishPanel(open);
+}
+
 // Finger-driven swipe: once a horizontal drag is recognised, the swipe owns the
 // touch and tracks the finger directly, then eases to whichever page it was
 // thrown towards.
@@ -735,7 +1047,7 @@ bool overlayVisible() {
 
 bool swipeCanStartAt(int16_t x, int16_t y) {
   if (overlayVisible()) return false;
-  if (activePage == kPageVolume) {
+  if (activePage == kPageVolume && !panelOpen) {
     // Drags that start on the volume ring belong to the ring.
     const int dx = x - kScreen / 2, dy = y - kScreen / 2;
     if (dx * dx + dy * dy > 138 * 138) return false;
@@ -772,6 +1084,37 @@ void trackSwipe(int dir) {
   finishSlide(commit ? to : from);
 }
 
+// Pull the control panel down (or push it back up) with the finger, then let
+// it settle open or closed.
+void trackPanel() {
+  const bool opening = !panelOpen;
+  if (!readyToSlide(activePage, kPanel)) return;
+
+  board::ignoreTouchUntilRelease();
+  lv_indev_reset(nullptr, nullptr);
+
+  const int start = opening ? 0 : kScreen;
+  int progress = start;
+  float velocity = 0;  // px per ms, downwards
+  uint32_t lastMs = millis();
+  int16_t x, y;
+  while (board::readTouchPoint(x, y)) {
+    const int next = constrain(start + (y - swipe.startY), 0, kScreen);
+    const uint32_t now = millis();
+    if (now > lastMs) velocity = 0.6f * velocity + 0.4f * float(next - progress) / (now - lastMs);
+    lastMs = now;
+    progress = next;
+    drawCover(progress);
+  }
+
+  const bool open = opening ? progress > kScreen / 3 || velocity > 0.4f
+                            : progress > kScreen * 2 / 3 && velocity > -0.4f;
+  const int target = open ? kScreen : 0;
+  const uint32_t duration = 60 + uint32_t(abs(target - progress)) * 220 / kScreen;
+  animate(progress, target, duration, drawCover);
+  finishPanel(open);
+}
+
 void detectSwipe() {
   int16_t x, y;
   if (!board::lastTouch(x, y)) {
@@ -784,14 +1127,18 @@ void detectSwipe() {
   }
   if (!swipe.eligible) return;
   const int dx = x - swipe.startX, dy = y - swipe.startY;
-  if (abs(dy) > 24 && abs(dy) > abs(dx)) {
-    swipe.eligible = false;  // vertical movement: not a page swipe
+  if (abs(dy) > abs(dx)) {
+    // Vertical: down opens the control panel, up closes it.
+    if (abs(dy) < 20) return;
+    swipe.eligible = false;
+    if ((dy > 0) != panelOpen) trackPanel();
     return;
   }
   if (abs(dx) < 16) return;
+  swipe.eligible = false;
+  if (panelOpen) return;  // no page swipes under the panel
   const int dir = dx < 0 ? 1 : -1;  // finger moving left reveals the page to the right
   const int target = activePage + dir;
-  swipe.eligible = false;
   if (target >= 0 && target < kPageCount) trackSwipe(dir);
 }
 
@@ -802,7 +1149,7 @@ void detectSwipe() {
 
 void begin() {
   for (bool &stale : snapStale) stale = true;
-  loadTheme();
+  loadSettings();
   lv_display_t *display = lv_display_get_default();
   lv_display_set_theme(display, lv_theme_default_init(display, col(accent), col(kTextDim), true,
                                                       &lv_font_montserrat_16));
@@ -812,7 +1159,7 @@ void begin() {
   lv_obj_set_style_bg_opa(screen, LV_OPA_COVER, 0);
   lv_obj_remove_flag(screen, LV_OBJ_FLAG_SCROLLABLE);
 
-  for (int i = 0; i < kPageCount; ++i) {
+  for (int i = 0; i < kSnapCount; ++i) {
     // Opaque so its snapshot includes the background.
     content[i] = lv_obj_create(screen);
     lv_obj_remove_style_all(content[i]);
@@ -827,10 +1174,13 @@ void begin() {
   buildVolumePage(content[kPageVolume]);
   buildPlayerPage(content[kPagePlayer]);
   buildThemePage(content[kPageTheme]);
+  buildPanel(content[kPanel]);
+  lv_obj_set_y(content[kPanel], -kScreen);  // closed: just above the screen
   buildPageDots();
   buildOverlays();
 
   applyTheme(themeIndex, false);
+  renderSupply();
   setPage(kPageVolume);
 }
 
@@ -852,6 +1202,7 @@ void applyState(const kef::State &s) {
       s.canPlayPause != prev.canPlayPause || s.canSkip != prev.canSkip ||
       strcmp(s.title, prev.title) || strcmp(s.artist, prev.artist) || strcmp(s.album, prev.album))
     renderPlayer();
+  if (first || strcmp(s.artUrl, prev.artUrl)) art::request(s.artUrl);
   renderProgress();
   renderOverlays();
 }
@@ -863,14 +1214,16 @@ void handleInput(const board::InputEvent &input) {
   if (!haveState || !shown.wifiConnected || !shown.reachable || !shown.poweredOn) return;
 
   const int direction = input.type == board::Input::RotateCw ? 1 : -1;
-  if (activePage == kPageTheme)
+  if (activePage == kPageTheme && !panelOpen) {
+    board::detent();
     applyTheme(themeIndex + direction, true);  // saved once you stop
-  else
+  } else
     changeVolume(direction, input.timeMs);
 }
 
 void tick() {
   static uint32_t lastProgressMs = 0;
+  static uint32_t lastSupplyMs = 0;
   const uint32_t now = millis();
 
   if (now - lastProgressMs >= 250) {
@@ -886,12 +1239,45 @@ void tick() {
     pendingPage = -1;
     slideToPage(target);
   }
+  if (pendingPanel >= 0) {
+    const bool open = pendingPanel;
+    pendingPanel = -1;
+    slidePanel(open);
+  }
+  if (updateHideAt && int32_t(now - updateHideAt) >= 0) {
+    updateHideAt = 0;
+    setHidden(updateOverlay, true);
+  }
+  const uint16_t *artPixels;
+  if (art::takeUpdate(artPixels)) showArt(artPixels);
   detectSwipe();
   refreshSnapshots();
-  saveThemeIfDue();
+  saveSettingsIfDue();
+  if (now - lastSupplyMs >= 5000) {
+    lastSupplyMs = now;
+    renderSupply();
+  }
+  managePower();
+}
 
-  const uint32_t idle = lv_display_get_inactive_time(nullptr);
-  board::setBacklightTarget(idle > DIM_AFTER_MS ? BACKLIGHT_DIM : BACKLIGHT_ACTIVE);
+// Called from inside ArduinoOTA's handler, so it draws the frame itself.
+void showUpdate(int percent) {
+  setHidden(updateOverlay, false);
+  updateHideAt = 0;
+  lv_arc_set_value(updateArc, percent);
+  char text[8];
+  snprintf(text, sizeof(text), "%d%%", percent);
+  setText(updateLabel, text);
+  lv_display_trigger_activity(nullptr);
+  board::setBacklightTarget(brightness);
+  board::poll();
+  lv_timer_handler();
+}
+
+void endUpdate(bool ok) {
+  setText(updateLabel, ok ? "Restarting" : "Failed");
+  if (!ok) updateHideAt = millis() + 3000;
+  lv_timer_handler();
 }
 
 }  // namespace ui

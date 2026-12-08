@@ -2,6 +2,8 @@
 
 #include <Arduino_GFX_Library.h>
 #include <Wire.h>
+#include <driver/gpio.h>
+#include <esp_sleep.h>
 #include <lvgl.h>
 
 #include "config.h"
@@ -29,6 +31,13 @@ constexpr int kPinBacklight = 47;
 constexpr int kPinSda = 11;  // touch and haptics share this bus
 constexpr int kPinScl = 12;
 constexpr int kPinTouchReset = 10;
+constexpr int kPinTouchInt = 9;  // pulled low while a finger is down
+
+// The board's 5 V rail through a 10k/10k divider (R62/R63 in the schematic).
+// On USB that's the USB supply, about 4.6-4.7 V whether a cell is fitted or
+// not; on battery it's the cell less the drop through the board's power path.
+// The charger lives on the daughter board and tells the ESP32-S3 nothing.
+constexpr int kPinSupplySense = 1;
 
 // The knob lines aren't a quadrature pair: each detent pulls one of them low
 // for 15-30 ms, GPIO8 for clockwise and GPIO7 for counter-clockwise.
@@ -200,11 +209,35 @@ void initHaptics() {
 
 uint8_t backlightLevel = 0;
 uint8_t backlightTarget = BACKLIGHT_ACTIVE;
+bool panelAsleep = false;  // sent SLPIN once the backlight faded to 0
+
+// ---------------------------------------------------------------------------
+// Supply
+
+float supply = 0;
+uint32_t nextSupplyMs = 0;
+
+void sampleSupply() {
+  uint32_t mv = 0;
+  for (int i = 0; i < 16; ++i) mv += analogReadMilliVolts(kPinSupplySense);
+  const float volts = mv / 16.0f * 2 / 1000.0f;
+  nextSupplyMs = millis() + 5000;
+  // Smooth over Wi-Fi's load spikes, but follow a plug or unplug at once.
+  if (supply == 0 || fabsf(volts - supply) > 0.3f)
+    supply = volts;
+  else
+    supply += (volts - supply) * 0.4f;
+}
 
 }  // namespace
 
 void begin() {
   inputQueue = xQueueCreate(32, sizeof(InputEvent));
+
+  // deepSleep() held the haptic driver off; let go of the pin.
+  gpio_deep_sleep_hold_dis();
+  gpio_hold_dis(gpio_num_t(kPinHapticEnable));
+  sampleSupply();
 
   ledcAttach(kPinBacklight, 20000, 8);
   ledcWrite(kPinBacklight, 0);
@@ -242,6 +275,10 @@ void begin() {
 }
 
 void poll() {
+  if (backlightTarget > 0 && panelAsleep) {
+    panel->displayOn();
+    panelAsleep = false;
+  }
   // Fade the backlight a few steps per loop.
   if (backlightLevel != backlightTarget) {
     const int diff = int(backlightTarget) - int(backlightLevel);
@@ -249,14 +286,37 @@ void poll() {
     backlightLevel = uint8_t(int(backlightLevel) + step);
     ledcWrite(kPinBacklight, backlightLevel);
   }
+  // Once dark, the panel's controller can sleep too (it keeps its picture).
+  if (backlightLevel == 0 && backlightTarget == 0 && !panelAsleep) {
+    panel->displayOff();
+    panelAsleep = true;
+  }
+  if (int32_t(millis() - nextSupplyMs) >= 0) sampleSupply();
 }
 
 bool nextInput(InputEvent &out) {
   return xQueueReceive(inputQueue, &out, 0) == pdTRUE;
 }
 
+namespace {
+uint8_t loadedEffect = HAPTIC_EFFECT;  // what initHaptics() put in the sequence
+
+void playEffect(uint8_t effect) {
+  if (!hapticReady || !effect) return;
+  if (effect != loadedEffect) {
+    writeReg(kAddrHaptic, 0x04, effect);
+    loadedEffect = effect;
+  }
+  writeReg(kAddrHaptic, 0x0C, 0x01);  // GO (restarts the effect if one is playing)
+}
+}  // namespace
+
 void click() {
-  if (hapticReady) writeReg(kAddrHaptic, 0x0C, 0x01);  // GO
+  playEffect(HAPTIC_EFFECT);
+}
+
+void detent() {
+  playEffect(HAPTIC_KNOB_EFFECT);
 }
 
 void slideFrame(const uint16_t *left, const uint16_t *right, uint32_t strideBytes, int offset) {
@@ -274,6 +334,18 @@ void slideFrame(const uint16_t *left, const uint16_t *right, uint32_t strideByte
     l += strideBytes;
     r += strideBytes;
   }
+  panel->draw16bitRGBBitmap(0, 0, drawBuf, kWidth, kHeight);
+}
+
+void coverFrame(const uint16_t *under, const uint16_t *over, uint32_t strideBytes, int offset) {
+  offset = constrain(offset, 0, kHeight);
+
+  uint16_t *dst = drawBuf;
+  const size_t rowBytes = kWidth * 2;
+  const auto *o = reinterpret_cast<const uint8_t *>(over) + (kHeight - offset) * strideBytes;
+  for (int y = 0; y < offset; ++y, dst += kWidth, o += strideBytes) memcpy(dst, o, rowBytes);
+  const auto *u = reinterpret_cast<const uint8_t *>(under) + offset * strideBytes;
+  for (int y = offset; y < kHeight; ++y, dst += kWidth, u += strideBytes) memcpy(dst, u, rowBytes);
   panel->draw16bitRGBBitmap(0, 0, drawBuf, kWidth, kHeight);
 }
 
@@ -315,7 +387,55 @@ void setBacklightTarget(uint8_t level) {
 }
 
 bool isDimmed() {
-  return backlightTarget < BACKLIGHT_ACTIVE;
+  return backlightTarget <= BACKLIGHT_DIM;
+}
+
+float supplyVolts() {
+  return supply;
+}
+
+bool onUsb() {
+  return supply > 4.45f;
+}
+
+bool onBattery() {
+  // A reading below a cell's range means something's off; count it as USB,
+  // which keeps the knob awake.
+  return supply >= 2.8f && !onUsb();
+}
+
+float batteryVolts() {
+  return supply + BATTERY_VOLTS_TRIM;
+}
+
+void deepSleep() {
+  Serial.printf("[board] sleeping (supply %.2f V)\n", supply);
+  Serial.flush();
+  ledcWrite(kPinBacklight, 0);  // R4 keeps the backlight off once the pin lets go
+  if (!panelAsleep) panel->displayOff();
+
+  // Haptic driver into standby, and its enable held low through sleep.
+  if (hapticReady) writeReg(kAddrHaptic, 0x01, 0x40);
+  pinMode(kPinHapticEnable, OUTPUT);
+  digitalWrite(kPinHapticEnable, LOW);
+  gpio_hold_en(gpio_num_t(kPinHapticEnable));
+  gpio_deep_sleep_hold_en();
+
+  // Wake on a knob detent (both lines have 10k pull-ups on the board) or a
+  // touch. If the touch line is already low, it would wake us at once, so
+  // leave it out rather than restart in a loop.
+  uint64_t wakePins = (1ULL << kPinKnobCw) | (1ULL << kPinKnobCcw);
+  pinMode(kPinTouchInt, INPUT);
+  if (digitalRead(kPinTouchInt))
+    wakePins |= 1ULL << kPinTouchInt;
+  else
+    Serial.println("[board] touch line is low; only the knob will wake");
+  esp_sleep_enable_ext1_wakeup(wakePins, ESP_EXT1_WAKEUP_ANY_LOW);
+  esp_deep_sleep_start();
+}
+
+bool wokeFromSleep() {
+  return esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT1;
 }
 
 }  // namespace board

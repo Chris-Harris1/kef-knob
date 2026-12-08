@@ -2,11 +2,19 @@
 
 #include <ArduinoJson.h>
 #include <HTTPClient.h>
+#include <Preferences.h>
 #include <WiFi.h>
+#include <esp_sleep.h>
+#include <lwip/sockets.h>
 
+#include <atomic>
 #include <initializer_list>
 
 #include "config.h"
+
+#ifndef KEF_NAME
+#define KEF_NAME ""
+#endif
 
 namespace kef {
 namespace {
@@ -92,6 +100,10 @@ bool limitEnabled = false;
 int limitValue = 100;
 bool sourceRefreshNeeded = false;  // set when the speaker woke or started playing by itself
 
+// Bumped whenever the speaker's address changes, so kept-alive connections to
+// the old one are dropped.
+std::atomic<uint32_t> hostGeneration{0};
+
 JsonDocument valueFilter;  // for getData: [ <value> ]
 JsonDocument eventFilter;  // for pollQueue: [ {path, itemValue: <value>} ]
 
@@ -143,6 +155,7 @@ void buildFilters() {
     v["status"]["duration"] = true;
     v["controls"] = true;
     v["trackRoles"]["title"] = true;
+    v["trackRoles"]["icon"] = true;
     v["trackRoles"]["mediaData"]["metaData"]["artist"] = true;
     v["trackRoles"]["mediaData"]["metaData"]["album"] = true;
   };
@@ -237,6 +250,7 @@ void applyValue(const char *path, JsonVariantConst v) {
     copyText(state.title, sizeof(state.title), title);
     copyText(state.artist, sizeof(state.artist), meta["artist"] | "");
     copyText(state.album, sizeof(state.album), meta["album"] | "");
+    copyText(state.artUrl, sizeof(state.artUrl), v["trackRoles"]["icon"] | "");
     state.durationMs = v["status"]["duration"] | 0u;
     // e.g. TV/optical report {"pause":false,"next_":false,"previous":false}
     JsonVariantConst controls = v["controls"];
@@ -282,8 +296,13 @@ String urlEncode(const char *s) {
   return out;
 }
 
+String currentHost() {
+  Lock lock;
+  return state.host;
+}
+
 String apiUrl(const String &pathAndQuery) {
-  return String("http://") + KEF_HOST + pathAndQuery;
+  return "http://" + currentHost() + pathAndQuery;
 }
 
 // One per task. `reuse` keeps the TCP connection open between requests: on a
@@ -293,8 +312,14 @@ struct Http {
   WiFiClient client;
   HTTPClient http;
   bool reuse = false;
+  uint32_t generation = 0;
 
   int request(const String &url, const String *postBody, String &response, uint16_t timeoutMs) {
+    if (generation != hostGeneration) {  // HTTPClient would reuse a socket to the old host
+      http.end();
+      client.stop();
+      generation = hostGeneration;
+    }
     http.setReuse(reuse);
     http.setConnectTimeout(4000);
     http.setTimeout(timeoutMs);
@@ -439,6 +464,142 @@ void sendControl(Http &h, Control control) {
 }
 
 // ---------------------------------------------------------------------------
+// Finding the speaker
+//
+// Multicast discovery (mDNS, SSDP) doesn't cross VLANs, but plain HTTP does, so
+// the knob asks every address in the speaker's /24 for its name instead. The
+// address it finds is saved, and only searched for again when it stops
+// answering (a new DHCP lease, say).
+
+void setHost(const String &host) {
+  {
+    Lock lock;
+    if (host == state.host) return;
+    copyText(state.host, sizeof(state.host), host.c_str());
+    markChanged();
+  }
+  ++hostGeneration;
+}
+
+void setSearching(bool searching, const String &subnet = "") {
+  Lock lock;
+  state.searching = searching;
+  copyText(state.searchSubnet, sizeof(state.searchSubnet), subnet.c_str());
+  markChanged();
+}
+
+// The first three parts of the subnet to search: KEF_SUBNET, else KEF_HOST's,
+// else the knob's own.
+String searchPrefix() {
+#if defined(KEF_SUBNET)
+  return KEF_SUBNET;
+#elif defined(KEF_HOST)
+  const String ip = KEF_HOST;
+  return ip.substring(0, ip.lastIndexOf('.'));
+#else
+  const String ip = WiFi.localIP().toString();
+  return ip.substring(0, ip.lastIndexOf('.'));
+#endif
+}
+
+// Connects to port 80 on `count` addresses from prefix.first at once and
+// reports which ones accepted within `waitMs`.
+void probeWebPorts(const String &prefix, int first, int count, bool *open, uint32_t waitMs) {
+  int fds[count];
+  for (int i = 0; i < count; ++i) {
+    open[i] = false;
+    fds[i] = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (fds[i] < 0) continue;
+    fcntl(fds[i], F_SETFL, fcntl(fds[i], F_GETFL, 0) | O_NONBLOCK);
+    sockaddr_in addr = {};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(80);
+    inet_pton(AF_INET, (prefix + "." + String(first + i)).c_str(), &addr.sin_addr);
+    if (connect(fds[i], reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0) {
+      open[i] = true;
+    } else if (errno != EINPROGRESS) {
+      close(fds[i]);
+      fds[i] = -1;
+    }
+  }
+  const uint32_t startMs = millis();
+  for (;;) {
+    fd_set pending;
+    FD_ZERO(&pending);
+    int maxFd = -1;
+    for (int i = 0; i < count; ++i) {
+      if (fds[i] < 0 || open[i]) continue;
+      FD_SET(fds[i], &pending);
+      maxFd = max(maxFd, fds[i]);
+    }
+    const int32_t leftMs = int32_t(waitMs - (millis() - startMs));
+    if (maxFd < 0 || leftMs <= 0) break;
+    timeval timeout = {leftMs / 1000, (leftMs % 1000) * 1000};
+    if (select(maxFd + 1, nullptr, &pending, nullptr, &timeout) <= 0) break;
+    for (int i = 0; i < count; ++i) {
+      if (fds[i] < 0 || !FD_ISSET(fds[i], &pending)) continue;
+      int error = 0;
+      socklen_t length = sizeof(error);
+      getsockopt(fds[i], SOL_SOCKET, SO_ERROR, &error, &length);
+      if (error == 0) {
+        open[i] = true;
+      } else {  // refused: something's there, but not a web server
+        close(fds[i]);
+        fds[i] = -1;
+      }
+    }
+  }
+  for (int i = 0; i < count; ++i)
+    if (fds[i] >= 0) close(fds[i]);
+}
+
+// The speaker's name as its API reports it, or "" if `host` isn't a KEF speaker.
+String speakerName(Http &h, const String &host) {
+  String body;
+  const String url = "http://" + host + "/api/getData?path=" + urlEncode(kPathName) + "&roles=value";
+  if (h.request(url, nullptr, body, 1500) != HTTP_CODE_OK) return "";
+  JsonDocument doc;
+  if (deserializeJson(doc, body)) return "";
+  return doc[0]["string_"] | "";
+}
+
+// Searches the subnet for the speaker (the one called KEF_NAME, if that's
+// set) and returns its address, or "" if it isn't there.
+String searchForSpeaker(Http &h) {
+  // Ten at a time leaves sockets for the knob's other connections. On a weak
+  // link a lost SYN isn't resent for ~3 s, so a miss gets a slower second pass.
+  constexpr int kBatch = 10;
+  constexpr uint32_t kPassWaitMs[] = {500, 1200};
+  const String prefix = searchPrefix();
+  setSearching(true, prefix + ".x");
+  String found;
+  for (int pass = 0; pass < 2 && found.isEmpty(); ++pass) {
+    Serial.printf("[kef] searching %s.1-254 for speakers%s\n", prefix.c_str(), pass ? ", more slowly" : "");
+    for (int first = 1; first <= 254 && found.isEmpty(); first += kBatch) {
+      const int count = min(kBatch, 255 - first);
+      bool open[kBatch];
+      probeWebPorts(prefix, first, count, open, kPassWaitMs[pass]);
+      for (int i = 0; i < count && found.isEmpty(); ++i) {
+        if (!open[i]) continue;
+        const String host = prefix + "." + String(first + i);
+        const String name = speakerName(h, host);
+        if (name.isEmpty()) {
+          Serial.printf("[kef]   %s: a web server, not a speaker\n", host.c_str());
+        } else if (*KEF_NAME && !name.equalsIgnoreCase(KEF_NAME)) {
+          Serial.printf("[kef]   %s: \"%s\", not \"%s\"\n", host.c_str(), name.c_str(), KEF_NAME);
+        } else {
+          Serial.printf("[kef]   %s: \"%s\"\n", host.c_str(), name.c_str());
+          found = host;
+        }
+      }
+    }
+  }
+  setSearching(false);
+  if (found.isEmpty()) Serial.printf("[kef] no speaker found on %s.x\n", prefix.c_str());
+  return found;
+}
+
+// ---------------------------------------------------------------------------
 // Tasks
 
 void setLink(bool wifi, bool reachable) {
@@ -465,6 +626,13 @@ void reportWifiTrouble() {
 // Mesh networks don't always hand the ESP32 their nearest node, and on a weak
 // node replies stall for seconds. While the link is weak, look for a clearly
 // stronger node with the same SSID and move to it.
+volatile bool powerSave = false;
+
+// The node we were on, kept through deep sleep so waking can rejoin it
+// directly instead of scanning first (which takes a couple of seconds).
+RTC_DATA_ATTR uint8_t lastBssid[6];
+RTC_DATA_ATTR uint8_t lastChannel = 0;
+
 void roamTask(void *) {
   constexpr int kWeakRssi = -60;
   constexpr int kMinGainDb = 10;  // hysteresis so we don't flap between nodes
@@ -474,7 +642,7 @@ void roamTask(void *) {
   uint32_t nextScanMs = 5000;
   for (;;) {
     vTaskDelay(pdMS_TO_TICKS(1000));
-    if (int32_t(millis() - nextScanMs) < 0) continue;
+    if (powerSave || int32_t(millis() - nextScanMs) < 0) continue;  // scans are costly; wait for use
     nextScanMs = millis() + 30000;
     if (WiFi.status() == WL_CONNECTED && WiFi.RSSI() < kWeakRssi) {
       const int current = WiFi.RSSI();
@@ -507,6 +675,11 @@ void roamTask(void *) {
 // Scans first and joins the strongest node broadcasting our SSID, instead of
 // whichever node answers first (often a distant one on this mesh).
 void joinStrongest() {
+  if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT1 && lastChannel) {
+    Serial.printf("[wifi] woke from sleep, rejoining ch%u\n", lastChannel);
+    WiFi.begin(WIFI_SSID, WIFI_PASSWORD, lastChannel, lastBssid);
+    return;
+  }
   const int n = WiFi.scanNetworks(false, false, false, 120);
   int best = -1;
   for (int i = 0; i < n; ++i)
@@ -528,9 +701,19 @@ void joinStrongest() {
 void pollTask(void *) {
   joinStrongest();
 
+  // The speaker we last reached, else the configured one, else none (search).
+  Preferences saved;
+  saved.begin("kef", false);
+#ifdef KEF_HOST
+  setHost(saved.getString("host", KEF_HOST));
+#else
+  setHost(saved.getString("host", ""));
+#endif
+
   Http h;
   String queueId;
   uint8_t failures = 0;
+  uint8_t missedConnects = 0;  // in a row; two and we search for the speaker
   uint32_t disconnectedSinceMs = millis();
   uint32_t refetchAtMs = 0;
   bool wasConnected = false;
@@ -556,19 +739,34 @@ void pollTask(void *) {
                     WIFI_SSID, WiFi.BSSIDstr().c_str(), WiFi.channel(),
                     WiFi.localIP().toString().c_str(), WiFi.RSSI(),
                     heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+      memcpy(lastBssid, WiFi.BSSID(), sizeof(lastBssid));
+      lastChannel = WiFi.channel();
     }
     if (queueId.isEmpty()) {
+      if (currentHost().isEmpty() || missedConnects >= 2) {
+        missedConnects = 0;
+        const String found = searchForSpeaker(h);
+        if (found.isEmpty()) {
+          if (currentHost().isEmpty()) vTaskDelay(pdMS_TO_TICKS(15000));  // nothing to try meanwhile
+          continue;
+        }
+        setHost(found);
+      }
       bool complete = true;
       if (!fetchAll(h, complete) || !createQueue(h, queueId)) {
         queueId = "";
+        ++missedConnects;
         setLink(true, false);
         vTaskDelay(pdMS_TO_TICKS(3000));
         continue;
       }
+      missedConnects = 0;
       refetchAtMs = complete ? 0 : millis() + 5000;
       failures = 0;
       setLink(true, true);
-      Serial.printf("[kef] connected to %s, queue %s\n", KEF_HOST, queueId.c_str());
+      const String host = currentHost();
+      if (saved.getString("host", "") != host) saved.putString("host", host);
+      Serial.printf("[kef] connected to %s, queue %s\n", host.c_str(), queueId.c_str());
     }
     if (refetchAtMs && int32_t(millis() - refetchAtMs) >= 0)
       refetchAtMs = fetchOptional(h) ? 0 : millis() + 5000;
@@ -644,13 +842,23 @@ void begin() {
   WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
   WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
   WiFi.setHostname("kef-remote");
-  WiFi.setSleep(false);  // modem sleep adds 100ms+ latency to every request
+  WiFi.setSleep(false);  // modem sleep adds 100ms+ latency to every request; see setPowerSave()
   WiFi.setAutoReconnect(true);
   // The poll task joins the network (after a scan, so it doesn't block the UI).
 
   xTaskCreatePinnedToCore(commandTask, "kef-cmd", 8192, nullptr, 3, &commandTaskHandle, 0);
   xTaskCreatePinnedToCore(pollTask, "kef-poll", 8192, nullptr, 2, nullptr, 0);
   xTaskCreatePinnedToCore(roamTask, "wifi-roam", 4096, nullptr, 1, nullptr, 0);
+}
+
+void setPowerSave(bool on) {
+  if (on == powerSave) return;
+  powerSave = on;
+  WiFi.setSleep(on);
+}
+
+String host() {
+  return currentHost();
 }
 
 uint32_t revision() {

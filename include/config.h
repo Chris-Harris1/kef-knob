@@ -11,10 +11,29 @@
 // 6 Lime, 7 Gold). The on-device choice is saved and overrides this.
 #define UI_DEFAULT_THEME 0
 
-// Backlight levels (0-255) and how long before the screen dims.
+// Backlight levels (0-255) and how long before the screen dims. BACKLIGHT_ACTIVE
+// is only the starting brightness: the slider in the control panel sets and
+// saves your own.
 #define BACKLIGHT_ACTIVE 230
 #define BACKLIGHT_DIM    18
 #define DIM_AFTER_MS     30000
+
+// Power saving. Once dimmed, Wi-Fi dozes between beacons and the CPU slows down.
+// After SCREEN_OFF_AFTER_MS idle the screen turns off; after SLEEP_AFTER_MS the
+// knob goes into deep sleep until it's touched or turned. Waking takes a second
+// or two to rejoin Wi-Fi, and that first turn doesn't change the volume.
+// 0 = never sleep.
+#define SCREEN_OFF_AFTER_MS 60000
+#define SLEEP_AFTER_MS      300000
+// Sleep when not on battery too. Off by default so a knob on USB stays reachable for
+// updates over Wi-Fi.
+#define SLEEP_ON_USB        0
+
+// Added to the battery reading (volts). The board measures the cell through its
+// power path, which drops about 0.1 V, so a full cell read 86% uncorrected. To
+// fine-tune, measure the cell with a multimeter while the knob runs on battery
+// and add the difference from the "[power] battery" line on serial.
+#define BATTERY_VOLTS_TRIM 0.12f
 
 // Set to 1 if turning the knob clockwise lowers the volume.
 #define ENCODER_REVERSE 0
@@ -27,3 +46,8 @@
 // it plays (1 = strong click, 4 = sharp click, 7 = soft bump, 10 = double click).
 #define HAPTICS         1
 #define HAPTIC_EFFECT   1
+
+// Tick played for each knob step that changes the volume (or colour); none at
+// 0 or the volume limit, so the ends feel like a stop. 0 = no tick. Try
+// 24-26 (sharp tick, strongest to softest) or 3 (strong click at 30%).
+#define HAPTIC_KNOB_EFFECT 26

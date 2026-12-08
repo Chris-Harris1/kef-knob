@@ -29,6 +29,8 @@ bool nextInput(InputEvent &out);
 
 // A short haptic click (no-op if haptics are off or the driver is missing).
 void click();
+// A lighter tick for a knob step that changed something.
+void detent();
 
 // --- Page slides, done outside LVGL ---------------------------------------
 // LVGL redraws every widget for every frame of a scroll. A slide instead
@@ -37,6 +39,9 @@ void click();
 //
 // Shows `left` shifted left by `offset` px (0..360) with `right` filling in.
 void slideFrame(const uint16_t *left, const uint16_t *right, uint32_t strideBytes, int offset);
+// Shows the bottom `offset` rows (0..360) of `over` at the top of the screen,
+// covering `under`, as when a panel is pulled down over a page.
+void coverFrame(const uint16_t *under, const uint16_t *over, uint32_t strideBytes, int offset);
 // Hands the screen back to LVGL (a full redraw is requested).
 void endSlide();
 // Direct touch read for tracking a swipe while LVGL is paused.
@@ -46,8 +51,24 @@ void ignoreTouchUntilRelease();
 // The touch point LVGL last saw; false if not touching (or touch is ignored).
 bool lastTouch(int16_t &x, int16_t &y);
 
-// Backlight target (0-255); the change is faded in poll().
+// Backlight target (0-255); the change is faded in poll(). At 0 the panel's
+// controller sleeps too, and wakes when the target rises again.
 void setBacklightTarget(uint8_t level);
+// Dimmed or off (at or below BACKLIGHT_DIM): the knob is idle.
 bool isDimmed();
+
+// --- Power ------------------------------------------------------------------
+// The 5 V rail, measured every 5 s: the USB supply when plugged in, otherwise
+// the cell's voltage less the board's power-path drop. The board can't see a
+// cell while on USB, nor whether it's charging.
+float supplyVolts();
+bool onUsb();
+bool onBattery();
+// The cell's voltage while onBattery(), with BATTERY_VOLTS_TRIM added back.
+float batteryVolts();
+// Deep sleep until the knob turns or the screen is touched. Waking restarts
+// the firmware; wokeFromSleep() then says so.
+[[noreturn]] void deepSleep();
+bool wokeFromSleep();
 
 }  // namespace board
