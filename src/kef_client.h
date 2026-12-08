@@ -20,6 +20,9 @@ struct State {
 
   bool wifiConnected = false;
   bool reachable = false;  // speaker answered and the event queue is live
+  bool searching = false;  // scanning the subnet for the speaker
+  char host[16] = {};          // the speaker's address, "" until one is known
+  char searchSubnet[20] = {};  // e.g. "192.168.4.x" while searching
   bool poweredOn = false;
 
   int volume = 0;
@@ -31,6 +34,7 @@ struct State {
   char title[128] = {};
   char artist[96] = {};
   char album[96] = {};
+  char artUrl[384] = {};  // cover art (may be relative to the speaker), "" if none
   bool canPlayPause = true;  // what the current source supports
   bool canSkip = true;
   uint32_t durationMs = 0;
@@ -41,6 +45,16 @@ struct State {
 };
 
 void begin();
+
+// While nobody is using the knob, the radio dozes and stops scanning for a
+// better mesh node. Light wakes for every beacon the access point marks for
+// it (events arrive ~100 ms later); Deep sleeps through several beacons at a
+// time (~300 ms later), for when the screen is off.
+enum class PowerSave : uint8_t { Off, Light, Deep };
+void setPowerSave(PowerSave level);
+
+// The speaker's address ("" until found). Safe to call from any task.
+String host();
 
 uint32_t revision();
 State snapshot();
