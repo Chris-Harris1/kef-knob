@@ -851,10 +851,11 @@ void begin() {
   xTaskCreatePinnedToCore(roamTask, "wifi-roam", 4096, nullptr, 1, nullptr, 0);
 }
 
-void setPowerSave(bool on) {
-  if (on == powerSave) return;
-  powerSave = on;
-  WiFi.setSleep(on);
+void setPowerSave(PowerSave level) {
+  powerSave = level != PowerSave::Off;
+  WiFi.setSleep(level == PowerSave::Deep    ? WIFI_PS_MAX_MODEM
+                : level == PowerSave::Light ? WIFI_PS_MIN_MODEM
+                                            : WIFI_PS_NONE);
 }
 
 String host() {

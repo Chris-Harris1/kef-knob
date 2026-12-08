@@ -27,7 +27,7 @@ and settles when you let go. Your colour choice is saved and survives a restart.
 - In standby the screen shows a large wake button. Tap it to wake the speakers.
 - Changes made elsewhere (KEF Connect app, remote, TV) appear live, and the screen lights up to show them.
 - The screen dims after 30 s idle and turns off after a minute. A touch on a dimmed or dark screen only wakes it, so you won't press a button by accident.
-- **On battery**, the knob goes into deep sleep after 5 minutes idle and wakes when you touch or turn it. It takes a second or two to reconnect, and the turn that wakes it doesn't change the volume. On USB it stays awake so updates over Wi-Fi keep working. The control panel shows the battery level in place of its "CONTROLS" heading, and ⚡ CHARGING while on USB. The board can't see the battery while USB is connected (see Hardware notes).
+- **On battery**, the knob goes into deep sleep after 90 seconds idle and wakes when you touch or turn it. It takes a second or two to reconnect. Turns made meanwhile, including the one that woke it, are applied to the volume once the speaker answers. On USB it stays awake so updates over Wi-Fi keep working. The control panel shows the battery level in place of its "CONTROLS" heading, and ⚡ CHARGING while on USB. The board can't see the battery while USB is connected (see Hardware notes).
 
 ### Differences from the CrowPanel version
 
@@ -75,7 +75,9 @@ replaced by touch:
    the firmware. To require a password, see `OTA_PASSWORD` in `secrets.example.h`.
 
 The first build downloads the pioarduino platform (Arduino core 3 / ESP-IDF 5) and takes
-several minutes. Later builds are quick.
+several minutes. Later builds are quick. The platform is pinned to release 55.03.39, the last
+on Arduino core 3: pioarduino's "stable" link has moved on to core 4 / ESP-IDF 6, which LVGL
+9.1 doesn't build with.
 
 ## Customising
 
@@ -83,7 +85,7 @@ several minutes. Later builds are quick.
 
 - default colour theme (before one is picked on the Colour page)
 - starting brightness, dim level and dim timeout (the control panel's slider sets your own brightness)
-- power saving: screen-off and deep-sleep timeouts (`SCREEN_OFF_AFTER_MS`, `SLEEP_AFTER_MS`, `SLEEP_ON_USB`)
+- power saving: screen-off and deep-sleep timeouts (`SCREEN_OFF_AFTER_MS`, `SLEEP_AFTER_MS`, `SLEEP_ON_USB`), and the touch controller's own low-power mode (`TOUCH_NAP`)
 - knob direction (`ENCODER_REVERSE`)
 - screen orientation (`SCREEN_FLIP`)
 - haptics on/off and which effect plays (`HAPTICS`, `HAPTIC_EFFECT`)
@@ -125,13 +127,20 @@ values are ignored for a moment so the arc doesn't jitter. See
 
 The ST77916 keeps its own copy of the frame, so the ESP32 only sends what changed.
 LVGL renders dirty areas into a buffer in PSRAM, and the flush pushes them over a
-4-bit QSPI bus at 80 MHz through Arduino_GFX (a full 360×360 frame is about 260 KB).
+4-bit QSPI bus at 80 MHz (a full 360×360 frame is about 260 KB). Arduino_GFX sets up
+the panel and sends commands; pixels go out through `board::pushRect`, which copies rows
+from PSRAM into two small DMA buffers in internal RAM and keeps one sending while it fills
+the other.
 
 Page swipes don't go through LVGL. Each page is pre-rendered into an image in PSRAM while
-it's idle. A swipe copies rows of the two page images into one frame and pushes it to the
-panel (`board::slideFrame`, and `trackSwipe` in `ui.cpp`). The panel's tearing-effect
-line isn't wired to the ESP32, so frames aren't synced to its refresh, and a fast swipe may
-tear slightly.
+it's idle, stored in the panel's byte order. A swipe copies rows of the two page images
+straight into those DMA buffers (`board::slideFrame`, and `trackSwipe` in `ui.cpp`).
+
+The panel's tearing-effect line isn't wired to the ESP32, so frames can't be synced to its
+refresh, and a frame that takes longer to send than one refresh tears. Sending is kept as
+fast as the bus allows so that a tear, when there is one, is between two nearly identical
+frames. The serial log shows the time per frame after each swipe
+(`[board] slide: <frames> frames, <time> ms each`).
 
 ## Hardware notes
 
@@ -145,8 +154,9 @@ measured by the community
   (MADCTL 0xC0) and the touch coordinates.
 - **I²C (SDA=11, SCL=12):** CST816D touch @0x15 (INT=9, RST=10) and DRV2605L haptics @0x5A.
 - **Knob (GPIO8 / GPIO7):** these are not a quadrature pair. Each detent pulses one line low,
-  GPIO8 for clockwise and GPIO7 for counter-clockwise. The lines are sampled every 1 ms and a
-  level only counts once it's stable, because the edges ring and count double.
+  GPIO8 for clockwise and GPIO7 for counter-clockwise. While the knob moves, the lines are
+  sampled every 1 ms and a level only counts once it's stable, because the edges ring and count
+  double. Once both settle high, sampling stops until an edge interrupt.
 - **Haptics enable (GPIO38):** the DRV2605L answers on I²C either way, but its output stage
   stays off unless this pin is high. Never send it a device reset (MODE = 0x80). On this board
   that makes the chip drop off its address until the next power cycle.

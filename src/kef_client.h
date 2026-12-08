@@ -46,9 +46,12 @@ struct State {
 
 void begin();
 
-// While nobody is using the knob: let the radio doze between beacons (events
-// arrive a little later) and stop scanning for a better mesh node.
-void setPowerSave(bool on);
+// While nobody is using the knob, the radio dozes and stops scanning for a
+// better mesh node. Light wakes for every beacon the access point marks for
+// it (events arrive ~100 ms later); Deep sleeps through several beacons at a
+// time (~300 ms later), for when the screen is off.
+enum class PowerSave : uint8_t { Off, Light, Deep };
+void setPowerSave(PowerSave level);
 
 // The speaker's address ("" until found). Safe to call from any task.
 String host();

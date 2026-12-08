@@ -18,16 +18,22 @@
 #define BACKLIGHT_DIM    18
 #define DIM_AFTER_MS     30000
 
-// Power saving. Once dimmed, Wi-Fi dozes between beacons and the CPU slows down.
-// After SCREEN_OFF_AFTER_MS idle the screen turns off; after SLEEP_AFTER_MS the
-// knob goes into deep sleep until it's touched or turned. Waking takes a second
-// or two to rejoin Wi-Fi, and that first turn doesn't change the volume.
-// 0 = never sleep.
+// Power saving. Once dimmed, Wi-Fi dozes between beacons, the CPU slows down
+// and the haptic driver goes to standby. After SCREEN_OFF_AFTER_MS idle the
+// screen turns off, the UI stops drawing and Wi-Fi dozes longer; after
+// SLEEP_AFTER_MS the knob goes into deep sleep until it's touched or turned.
+// Waking takes a second or two to rejoin Wi-Fi; knob turns made meanwhile are
+// applied to the volume once the speaker answers. 0 = never sleep.
 #define SCREEN_OFF_AFTER_MS 60000
-#define SLEEP_AFTER_MS      300000
+#define SLEEP_AFTER_MS      90000
 // Sleep when not on battery too. Off by default so a knob on USB stays reachable for
 // updates over Wi-Fi.
 #define SLEEP_ON_USB        0
+
+// Let the touch controller use its own low-power mode while the screen is off
+// and during deep sleep. Set to 0 if a touch stops waking a dark screen
+// reliably (the knob always does).
+#define TOUCH_NAP 1
 
 // Added to the battery reading (volts). The board measures the cell through its
 // power path, which drops about 0.1 V, so a full cell read 86% uncorrected. To

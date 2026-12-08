@@ -152,6 +152,12 @@ kef::State shown;
 bool haveState = false;
 uint32_t lastDetentMs = 0;
 
+// Knob turns made while the knob reconnects after deep sleep (including the
+// one that woke it), applied once the speaker answers. Turns older than this
+// are dropped: by then it's unclear they were meant for the volume.
+int wakeSteps = 0;
+constexpr uint32_t kWakeStepsWindowMs = 15000;
+
 // ---------------------------------------------------------------------------
 // Helpers
 
@@ -363,6 +369,9 @@ bool takeSnapshot(int page) {
   if (!snap[page] ||
       lv_snapshot_take_to_draw_buf(content[page], LV_COLOR_FORMAT_RGB565, snap[page]) != LV_RESULT_OK)
     return false;
+  // Slides send these straight to the panel, so store them in its byte order.
+  board::toPanelOrder(reinterpret_cast<uint16_t *>(snap[page]->data),
+                      snap[page]->header.stride / 2 * snap[page]->header.h);
   snapStale[page] = false;
   return true;
 }
@@ -371,6 +380,7 @@ bool takeSnapshot(int page) {
 // it has been unchanged for a moment and nothing is being touched, so swipes
 // can usually start instantly.
 void refreshSnapshots() {
+  if (board::isScreenOff()) return;  // nobody can swipe; wait until it's back
   lv_indev_t *touch = lv_indev_get_next(nullptr);
   if (touch && lv_indev_get_state(touch) == LV_INDEV_STATE_PRESSED) return;
   const uint32_t now = millis();
@@ -964,7 +974,8 @@ void drawSlide(Page from, int dir, int progress) {
   }
 }
 
-// Eases from one progress value to another, one frame per vsync.
+// Eases from one progress value to another. Frames go out back to back (the
+// panel's refresh can't be seen from here), each placed by elapsed time.
 template <typename Draw>
 void animate(int fromProgress, int toProgress, uint32_t durationMs, Draw draw) {
   const uint32_t start = millis();
@@ -1205,15 +1216,28 @@ void applyState(const kef::State &s) {
   if (first || strcmp(s.artUrl, prev.artUrl)) art::request(s.artUrl);
   renderProgress();
   renderOverlays();
+
+  if (wakeSteps && s.wifiConnected && s.reachable) {
+    if (s.poweredOn && millis() < kWakeStepsWindowMs) {
+      Serial.printf("[ui] applying %d knob steps from waking up\n", wakeSteps);
+      kef::setVolume(constrain(s.volume + wakeSteps, 0, s.maxVolume));
+    }
+    wakeSteps = 0;
+  }
 }
 
 // The knob only turns: volume on most pages, a live colour preview on the
 // Colour page. Everything else is a tap or a swipe.
 void handleInput(const board::InputEvent &input) {
   lv_display_trigger_activity(nullptr);
-  if (!haveState || !shown.wifiConnected || !shown.reachable || !shown.poweredOn) return;
-
   const int direction = input.type == board::Input::RotateCw ? 1 : -1;
+  const bool connected = haveState && shown.wifiConnected && shown.reachable;
+  if (!connected && board::wokeFromSleep() && millis() < kWakeStepsWindowMs) {
+    wakeSteps += direction;  // applied in applyState() once connected
+    return;
+  }
+  if (!connected || !shown.poweredOn) return;
+
   if (activePage == kPageTheme && !panelOpen) {
     board::detent();
     applyTheme(themeIndex + direction, true);  // saved once you stop
@@ -1228,7 +1252,7 @@ void tick() {
 
   if (now - lastProgressMs >= 250) {
     lastProgressMs = now;
-    if (haveState) renderProgress();
+    if (haveState && !board::isScreenOff()) renderProgress();
   }
   if (toastHideAt && int32_t(now - toastHideAt) >= 0) {
     toastHideAt = 0;

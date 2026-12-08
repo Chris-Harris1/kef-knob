@@ -31,14 +31,18 @@ void logMemory() {
 }
 
 // While the screen is dimmed or off nobody is looking: slow the CPU and let
-// Wi-Fi doze. Both come back the moment the knob is touched or turned.
+// Wi-Fi doze, longer once the screen is off. Both come back the moment the
+// knob is touched or turned.
 void applyPowerSaving() {
-  static bool saving = false;
-  const bool idle = board::isDimmed();
-  if (idle == saving) return;
-  saving = idle;
-  setCpuFrequencyMhz(idle ? 80 : 240);
-  kef::setPowerSave(idle);
+  static kef::PowerSave applied = kef::PowerSave::Off;
+  const kef::PowerSave level = board::isScreenOff() ? kef::PowerSave::Deep
+                               : board::isDimmed()  ? kef::PowerSave::Light
+                                                    : kef::PowerSave::Off;
+  if (level == applied) return;
+  if ((level == kef::PowerSave::Off) != (applied == kef::PowerSave::Off))
+    setCpuFrequencyMhz(level == kef::PowerSave::Off ? 240 : 80);
+  applied = level;
+  kef::setPowerSave(level);
 }
 
 }  // namespace
@@ -66,10 +70,15 @@ void loop() {
     ui::applyState(state);
   }
 
+  // With the screen off there's nothing to draw: LVGL is left alone (a touch
+  // is watched for instead) and the loop mostly sleeps. A knob turn still
+  // ends the wait at once.
+  const bool screenOff = board::isScreenOff();
+  if (screenOff) board::pollWakeTouch();
   ui::tick();
-  lv_timer_handler();
+  if (!screenOff) lv_timer_handler();
   ota::poll();
   applyPowerSaving();
   logMemory();
-  delay(board::isDimmed() ? 20 : 2);
+  board::waitForInput(screenOff ? 50 : board::isDimmed() ? 20 : 4);
 }
